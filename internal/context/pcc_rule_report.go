@@ -14,7 +14,7 @@ type PccRuleError struct {
 	RuleReports []models.Pcf_SMPolCtrl_RuleReport
 	// Partial means valid siblings were enforced (TS 29.512 V17.11.0 clause 4.2.3.16).
 	Partial bool
-	err         error
+	err     error
 }
 
 func (e *PccRuleError) Error() string { return e.err.Error() }

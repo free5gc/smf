@@ -1238,7 +1238,10 @@ func (p *DataPath) AddChargingRules(smContext *SMContext, chgLevel ChargingLevel
 
 		var urrsToAttach []*URR
 
-		// A PCC rule without charging data of its own only uses the PDU session level charging.
+		// TS 29.512 V17.11.0 table 5.6.2.6-1 note 7: no refChgData
+		// means no charging for this PCC rule. Keep our existing aggregate
+		// PDU accounting below (TS 32.255 V17.10.0 clause 5.2.1.3)
+		// without creating a rule-specific URR when charging data is absent.
 		if chgData != nil {
 			urr, chgInfo := p.CreateUrrAndChgInfo(smContext, chgData, chgLevel, currentUPF)
 			if urr != nil && chgInfo != nil {

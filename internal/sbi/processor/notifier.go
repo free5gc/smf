@@ -117,7 +117,7 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 			// 5.5.2.2-2: report only rejected classifiers in a partial-success array.
 			c.JSON(http.StatusOK, []models.Pcf_SMPolCtrl_PartialSuccessReport{{
 				FailureCause: models.Pcf_SMPolCtrl_FailureCause_PCC_RULE_EVENT,
-				RuleReports: failures.RuleReports,
+				RuleReports:  failures.RuleReports,
 			}})
 			return
 		}
