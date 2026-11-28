@@ -10,23 +10,24 @@ import (
 )
 
 // SendSMPolicyAssociationUpdateByRuleReports reports the PCC rules the SMF failed to install,
-// activate or enforce (PCC Rule Error Report, TS 29.512 clause 4.2.4.15). It takes copies of
-// the PCF profile and SM policy ID so that it can run without holding the SM context lock.
+// activate or enforce (PCC Rule Error Report, TS 29.512 clause 4.2.4.15), and returns the
+// policies the PCF updated in its response (clause 4.2.4.2). It takes copies of the PCF profile
+// and SM policy ID so that it can run without holding the SM context lock.
 func (s *npcfService) SendSMPolicyAssociationUpdateByRuleReports(
 	pcfProfile *models.Nrf_NFDisc_NFProfile, smPolicyID string,
 	ruleReports []models.Pcf_SMPolCtrl_RuleReport,
-) error {
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
 	pcfURI := util.SearchNFServiceUri(pcfProfile, models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL)
 	client := s.getSMPolicyControlClient(pcfURI)
 	if client == nil {
-		return fmt.Errorf("SM Policy Control PCF API root unavailable")
+		return nil, fmt.Errorf("SM Policy Control PCF API root unavailable")
 	}
 
 	ctx, _, err := smf_context.GetSelf().
 		GetTokenCtxForNFInstance(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
 			models.Nrf_NFMgmt_NFType_PCF, pcfProfile.NfInstanceId)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	request := &SMPolCtrl.UpdateSMPolicyRequest{
@@ -35,10 +36,14 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByRuleReports(
 			RuleReports: ruleReports,
 		},
 	}
-	// The PCF removes the reported PCC rules (TS 29.512 clause 4.2.4.15): the returned decision
-	// is not enforced again.
-	if _, err = client.IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx, request); err != nil {
-		return fmt.Errorf("update sm policy [%s] with PCC rule reports failed: %s", smPolicyID, err)
+	// The PCF may retain, reinstall, modify or remove the reported PCC rules (clause 4.2.4.15):
+	// the policies it updates are returned, an empty decision if it does not update them.
+	rsp, err := client.IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx, request)
+	if err != nil {
+		return nil, fmt.Errorf("update sm policy [%s] with PCC rule reports failed: %s", smPolicyID, err)
 	}
-	return nil
+	if rsp == nil {
+		return nil, nil
+	}
+	return rsp.Pcf_SMPolCtrl_SmPolicyDecision, nil
 }

@@ -333,32 +333,38 @@ func (s *npcfService) SendSMPolicyAssociationTermination(smContext *smf_context.
 }
 
 // SendSMPolicyAssociationUpdateByAccessNetworkInfo reports the access network information
-// requested by the PCF (TS 29.512 clause 4.2.4.9). It takes copies of the PCF profile and
-// SM policy ID so that it can run without holding the SM context lock.
+// requested by the PCF (TS 29.512 clause 4.2.4.9), and returns the policies the PCF updated in its
+// response (clause 4.2.4.2). It takes copies of the PCF profile and SM policy ID so that it can run
+// without holding the SM context lock.
 func (s *npcfService) SendSMPolicyAssociationUpdateByAccessNetworkInfo(
 	pcfProfile *models.Nrf_NFDisc_NFProfile, smPolicyID string,
 	report *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
-) error {
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
 	pcfURI := util.SearchNFServiceUri(pcfProfile, models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL)
 	client := s.getSMPolicyControlClient(pcfURI)
 	if client == nil {
-		return fmt.Errorf("SM Policy Control PCF API root unavailable")
+		return nil, fmt.Errorf("SM Policy Control PCF API root unavailable")
 	}
 
 	ctx, _, err := smf_context.GetSelf().
 		GetTokenCtxForNFInstance(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
 			models.Nrf_NFMgmt_NFType_PCF, pcfProfile.NfInstanceId)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	request := &SMPolCtrl.UpdateSMPolicyRequest{
 		SmPolicyId:  &smPolicyID,
 		RequestBody: report,
 	}
-	// The report does not ask for new policies: the returned decision is not enforced again.
-	if _, err = client.IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx, request); err != nil {
-		return fmt.Errorf("update sm policy [%s] with access network information failed: %s", smPolicyID, err)
+	// The policies the PCF updates are returned, an empty decision if it does not update them
+	// (TS 29.512 clause 4.2.4.2).
+	rsp, err := client.IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx, request)
+	if err != nil {
+		return nil, fmt.Errorf("update sm policy [%s] with access network information failed: %s", smPolicyID, err)
 	}
-	return nil
+	if rsp == nil {
+		return nil, nil
+	}
+	return rsp.Pcf_SMPolCtrl_SmPolicyDecision, nil
 }
