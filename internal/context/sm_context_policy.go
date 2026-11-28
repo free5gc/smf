@@ -67,6 +67,10 @@ func (c *SMContext) AddQosFlow(qfi uint8, qos *models.Pcf_SMPolCtrl_QosData) {
 	}
 	qosFlow := NewQoSFlow(qfi, qos)
 	if qosFlow != nil {
+		if existing := c.AdditionalQosFlows[qfi]; existing != nil && existing.State != QoSFlowUnset {
+			// An established QoS flow is modified, not set up.
+			qosFlow.State = QoSFlowToBeModify
+		}
 		c.AdditionalQosFlows[qfi] = qosFlow
 	}
 }
@@ -113,7 +117,7 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	queueRule := func(id string, pcc *PCCRule) error {
 		chgLevel, err := pcc.IdentifyChargingLevel()
 		if err != nil {
-			return fail(id, models.Pcf_SMPolCtrl_FailureCode_INCOR_FLOW_INFO, err)
+			return fail(id, flowInfoFailureCode(pcc), err)
 		}
 
 		if chgLevel == PduSessionCharging {
@@ -273,7 +277,7 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 				pduChgDatas = append(pduChgDatas, data)
 			}
 		} else if err != nil {
-			return fail(id, models.Pcf_SMPolCtrl_FailureCode_INCOR_FLOW_INFO, err)
+			return fail(id, flowInfoFailureCode(pcc), err)
 		}
 	}
 

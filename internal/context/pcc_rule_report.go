@@ -26,8 +26,9 @@ type ruleFailure struct {
 }
 
 // newPccRuleError reports the PCC rules of decision that are not enforced because the PCC rule
-// failedID failed with failure. The SMF enforces the PCC rules of a decision all together, so
-// that the other PCC rules provisioned in decision are not enforced either. A PCC rule that was
+// failedID failed with failure. The SMF enforces the PCC rules of a decision all together (an
+// implementation limitation: partial enforcement is not supported), so that the other PCC rules
+// provisioned in decision are not enforced either. A PCC rule that was
 // installed before keeps its previous definition (ruleStatus ACTIVE); a new PCC rule is not
 // installed (ruleStatus INACTIVE).
 func (c *SMContext) newPccRuleError(
@@ -83,37 +84,59 @@ func flowInfoFailureCode(pcc *PCCRule) models.Pcf_SMPolCtrl_FailureCode {
 	}
 }
 
+// failedQosFlow is a QoS flow the AN failed to set up or to modify.
+type failedQosFlow struct {
+	qfi uint8
+	// modification is set when the AN rejected the modification of an established QoS flow,
+	// which it keeps with its previous parameters.
+	modification bool
+}
+
 // recordFailedQosFlow keeps a QoS flow the AN failed to set up or modify, to report its PCC rules.
-func (c *SMContext) recordFailedQosFlow(qfi uint8) {
-	c.failedQosFlows = append(c.failedQosFlows, qfi)
+func (c *SMContext) recordFailedQosFlow(qfi uint8, modification bool) {
+	c.failedQosFlows = append(c.failedQosFlows, failedQosFlow{qfi: qfi, modification: modification})
 }
 
 // TakeQosFlowFailureReports returns the reports of the PCC rules bound to the QoS flows the AN
-// failed to set up or modify since the last call: resource allocation was unsuccessful, so the
-// PCC rules are not enforced (TS 29.512 clause 4.2.4.15).
+// failed to set up or modify since the last call (TS 29.512 clause 4.2.4.15): resource allocation
+// was unsuccessful. The PCC rules of a QoS flow that could not be set up are not enforced
+// (ruleStatus INACTIVE); those of an established QoS flow whose modification failed keep their
+// previous definition (ruleStatus ACTIVE).
 func (c *SMContext) TakeQosFlowFailureReports() []models.Pcf_SMPolCtrl_RuleReport {
 	if len(c.failedQosFlows) == 0 {
 		return nil
 	}
-	failed := make(map[uint8]bool, len(c.failedQosFlows))
-	for _, qfi := range c.failedQosFlows {
-		failed[qfi] = true
+	failed := make(map[uint8]models.Pcf_SMPolCtrl_RuleStatus, len(c.failedQosFlows))
+	for _, flow := range c.failedQosFlows {
+		if flow.modification {
+			failed[flow.qfi] = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
+		} else {
+			failed[flow.qfi] = models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
+		}
 	}
 	c.failedQosFlows = nil
 
-	var ids []string
+	byStatus := make(map[models.Pcf_SMPolCtrl_RuleStatus][]string)
 	for id, pcc := range c.PCCRules {
-		if pcc != nil && pcc.QFI != 0 && failed[pcc.QFI] {
-			ids = append(ids, id)
+		if pcc == nil || pcc.QFI == 0 {
+			continue
+		}
+		if status, ok := failed[pcc.QFI]; ok {
+			byStatus[status] = append(byStatus[status], id)
 		}
 	}
-	if len(ids) == 0 {
-		return nil
+	var reports []models.Pcf_SMPolCtrl_RuleReport
+	for _, status := range []models.Pcf_SMPolCtrl_RuleStatus{
+		models.Pcf_SMPolCtrl_RuleStatus_INACTIVE, models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
+	} {
+		if ids := byStatus[status]; len(ids) != 0 {
+			sort.Strings(ids)
+			reports = append(reports, models.Pcf_SMPolCtrl_RuleReport{
+				PccRuleIds:  ids,
+				RuleStatus:  status,
+				FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+			})
+		}
 	}
-	sort.Strings(ids)
-	return []models.Pcf_SMPolCtrl_RuleReport{{
-		PccRuleIds:  ids,
-		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
-		FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
-	}}
+	return reports
 }

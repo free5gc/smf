@@ -120,8 +120,9 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	// [200 OK] array(PartialSuccessReport)
 	if err := smContext.ApplyPccRules(decision); err != nil {
 		smContext.Log.Errorf("apply sm policy decision error: %+v", err)
-		// The PCC rules of the decision are enforced all together: none is installed
-		// (subclause 4.2.3.2 in TS29512).
+		// The SMF enforces the PCC rules of a decision all together, so that none is installed:
+		// all of them are reported in an ErrorReport (subclause 4.2.3.2 in TS29512). Installing
+		// the other PCC rules with a PartialSuccessReport is not supported.
 		if errorReport := pccRuleErrorReport(err); errorReport != nil {
 			c.JSON(http.StatusBadRequest, errorReport)
 			return

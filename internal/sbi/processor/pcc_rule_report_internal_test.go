@@ -242,6 +242,72 @@ func TestQosFlowFailedToModifyIsReportedToPCF(t *testing.T) {
 	require.Len(t, pcf.received(), 1)
 }
 
+// The AN rejects the modification of an established QoS flow: it keeps the QoS flow with its
+// previous parameters, so its PCC rules are reported ACTIVE (TS 29.512 clause 4.2.4.15).
+func TestQosFlowModificationRejectedKeepsPccRulesActive(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	sm.AdditionalQosFlows[2].State = smf_context.QoSFlowSet
+	// The PCF modifies the QoS of the established QoS flow.
+	sm.AddQosFlow(2, &models.Pcf_SMPolCtrl_QosData{
+		QosId:  ruleReportTestQosID,
+		Var5qi: 8,
+		Arp:    &models.Arp{PriorityLevel: 8},
+	})
+	require.Equal(t, smf_context.QoSFlowToBeModify, sm.AdditionalQosFlows[2].State)
+
+	transfer, err := ngapie.MarshalBinary(&ngapie.PDUSessionResourceModifyResponseTransfer{
+		QosFlowFailedToAddOrModifyList: &ngapie.QosFlowListWithCause{List: []ngapie.QosFlowWithCauseItem{{
+			QosFlowIdentifier: &ngapie.QosFlowIdentifier{Value: 2},
+			Cause: &ngapie.Cause{Choice: &ngapie.CauseRadioNetwork{
+				Value: ngapie.CauseRadioNetworkPresentInvalidQosCombination,
+			}},
+		}}},
+	})
+	require.NoError(t, err)
+	rec := ueQosModUpdateSMContext(t, p, sm, models.UpdateSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+			N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_RSP,
+			N2SmInfo:     &models.RefToBinaryData{ContentId: "N2"},
+		},
+		BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "N2", Content: transfer},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{ruleReportTestPccRule},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+	}}, pcf.received()[0].RuleReports)
+	require.Equal(t, smf_context.QoSFlowSet, sm.AdditionalQosFlows[2].State, "kept by the AN")
+}
+
+// A new PCC rule with neither flow information nor application identifier is reported with
+// MISS_FLOW_INFO (TS 29.512 clause 5.6.3.9).
+func TestPolicyUpdateNotifyReportsMissingFlowInformation(t *testing.T) {
+	p, sm, _ := newRuleReportTestSession(t)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+	p.HandleSMPolicyUpdateNotify(c, models.Pcf_SMPolCtrl_SmPolicyNotification{
+		SmPolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{
+			PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
+				"PccRuleId-3": {PccRuleId: "PccRuleId-3", Precedence: 101, RefQosData: []string{ruleReportTestQosID}},
+			},
+		},
+	}, sm.Ref)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var report models.Pcf_SMPolCtrl_ErrorReport
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &report))
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{"PccRuleId-3"},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_MISS_FLOW_INFO,
+	}}, report.RuleReports)
+}
+
 // mustModifyResponse is a PDU Session Resource Modify Response Transfer with no failed QoS flow.
 func mustModifyResponse(t *testing.T) []byte {
 	t.Helper()

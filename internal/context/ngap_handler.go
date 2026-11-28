@@ -96,7 +96,7 @@ func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) err
 			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
 				qosFlow.State = QoSFlowUnset
 			}
-			ctx.recordFailedQosFlow(qfi)
+			ctx.recordFailedQosFlow(qfi, false)
 		}
 	}
 	return nil
@@ -135,12 +135,19 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 			logger.PduSessLog.Warnf("PDU Session Resource Modify QFI[%d] %s",
 				qfi, strNgapCause(item.Cause))
 
+			modification := false
 			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
-				qosFlow.State = QoSFlowUnset
+				// An established QoS flow whose modification failed is kept by the AN with its
+				// previous parameters.
+				if modification = qosFlow.State == QoSFlowToBeModify; modification {
+					qosFlow.State = QoSFlowSet
+				} else {
+					qosFlow.State = QoSFlowUnset
+				}
 			} else {
 				logger.PduSessLog.Warnf("PDU Session Resource Modify QFI[%d] not found in AdditionalQosFlows", qfi)
 			}
-			ctx.recordFailedQosFlow(qfi)
+			ctx.recordFailedQosFlow(qfi, modification)
 		}
 	}
 

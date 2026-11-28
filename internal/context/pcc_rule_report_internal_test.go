@@ -73,8 +73,8 @@ func TestTakeQosFlowFailureReports(t *testing.T) {
 	}}
 	require.Nil(t, c.TakeQosFlowFailureReports())
 
-	c.recordFailedQosFlow(2)
-	c.recordFailedQosFlow(9) // bound to no PCC rule
+	c.recordFailedQosFlow(2, false)
+	c.recordFailedQosFlow(9, false) // bound to no PCC rule
 	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
 		PccRuleIds:  []string{"PccRuleId-2", "PccRuleId-3"},
 		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
@@ -82,6 +82,38 @@ func TestTakeQosFlowFailureReports(t *testing.T) {
 	}}, c.TakeQosFlowFailureReports())
 	require.Nil(t, c.TakeQosFlowFailureReports(), "reported once")
 
-	c.recordFailedQosFlow(9)
+	c.recordFailedQosFlow(9, false)
 	require.Nil(t, c.TakeQosFlowFailureReports())
+
+	// The modification of the established QoS flow 1 failed: its PCC rules keep their previous
+	// definition.
+	c.recordFailedQosFlow(1, true)
+	c.recordFailedQosFlow(2, false)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{
+		{
+			PccRuleIds:  []string{"PccRuleId-2", "PccRuleId-3"},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+		},
+		{
+			PccRuleIds:  []string{"PccRuleId-1"},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+		},
+	}, c.TakeQosFlowFailureReports())
+}
+
+// A new QoS profile for an established QoS flow modifies it; for a QoS flow not established yet,
+// it is still to be set up.
+func TestAddQosFlowModifiesEstablishedFlow(t *testing.T) {
+	c := &SMContext{AdditionalQosFlows: map[uint8]*QoSFlow{}}
+	c.AddQosFlow(2, &models.Pcf_SMPolCtrl_QosData{QosId: "QosId-2", Var5qi: 9})
+	require.Equal(t, QoSFlowUnset, c.AdditionalQosFlows[2].State)
+	c.AddQosFlow(2, &models.Pcf_SMPolCtrl_QosData{QosId: "QosId-2", Var5qi: 8})
+	require.Equal(t, QoSFlowUnset, c.AdditionalQosFlows[2].State)
+
+	c.AdditionalQosFlows[2].State = QoSFlowSet
+	c.AddQosFlow(2, &models.Pcf_SMPolCtrl_QosData{QosId: "QosId-2", Var5qi: 7})
+	require.Equal(t, QoSFlowToBeModify, c.AdditionalQosFlows[2].State)
+	require.Equal(t, int32(7), c.AdditionalQosFlows[2].QoSProfile.Var5qi)
 }
