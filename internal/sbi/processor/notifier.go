@@ -12,6 +12,7 @@ import (
 	"github.com/free5gc/openapi/smf/EvtExpos"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
 )
 
@@ -106,6 +107,7 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	// TODO: implement waiting in concurrent architecture
 
 	smContext.SetState(smf_context.ModificationPending)
+	smContext.RecordSmPolicyDecision(decision)
 
 	// Update SessionRule from decision
 	if err := smContext.ApplySessionRules(decision); err != nil {
@@ -140,7 +142,39 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 
 	smContext.PostRemoveDataPath()
 
+	p.reportAccessNetworkInfo(smContext, decision)
+
 	c.Status(http.StatusNoContent)
+}
+
+// reportAccessNetworkInfo reports the access network information requested in an SM policy
+// decision, if any (subclause 4.2.4.9 in TS29512). The information the SMF does not have is
+// requested from the AMF first. It is sent asynchronously, without the SM context lock held by the
+// caller.
+func (p *Processor) reportAccessNetworkInfo(
+	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) {
+	report, missing := smContext.AccessNetworkInfoReport(decision)
+	if report == nil {
+		return
+	}
+	pcfProfile, smPolicyID := smContext.SelectedPCFProfile, smContext.SMPolicyID
+	amfProfile, supi := smContext.AMFProfile, smContext.Supi
+	notifyURI := fmt.Sprintf("%s://%s:%d%s/amf-events/%s", smf_context.GetSelf().URIScheme,
+		smf_context.GetSelf().RegisterIPv4, smf_context.GetSelf().SBIPort, factory.SmfCallbackUriPrefix, smContext.Ref)
+	go func() {
+		if missing.Location || missing.TimeZone {
+			ueLocation, ueTimeZone, err := p.Consumer().RequestAccessNetworkInfo(&amfProfile, supi, notifyURI, missing)
+			if err != nil {
+				logger.PduSessLog.Warnf("Access network information from the AMF unavailable: %v", err)
+			}
+			smf_context.CompleteAccessNetworkInfoReport(report, ueLocation, ueTimeZone)
+		}
+		if err := p.Consumer().SendSMPolicyAssociationUpdateByAccessNetworkInfo(
+			&pcfProfile, smPolicyID, report); err != nil {
+			logger.PduSessLog.Errorf("Report access network information failed: %v", err)
+		}
+	}()
 }
 
 func SendUpPathChgEventExposureNotification(

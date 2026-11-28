@@ -88,6 +88,9 @@ func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
 		{"charging", "/notify_" + session.Ref, &models.Chf_ConvCharging_ChargingNotifyRequest{
 			NotificationType: models.Chf_ConvCharging_NotificationType_REAUTHORIZATION,
 		}, http.StatusNoContent},
+		{"AMF event", "/amf-events/" + session.Ref, &models.Amf_EvtExpos_AmfEventNotification{
+			NotifyCorrelationId: session.Ref,
+		}, http.StatusNoContent},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body, err := json.Marshal(tt.body)

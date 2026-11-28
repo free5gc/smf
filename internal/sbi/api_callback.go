@@ -30,6 +30,14 @@ func (s *Server) getCallbackRoutes() []Route {
 			IsNotification: true,
 		},
 		{
+			Name:    "AmfEventNotification",
+			Method:  http.MethodPost,
+			Pattern: "/amf-events/:smContextRef",
+			APIFunc: s.HTTPAmfEventNotification,
+			// TS 29.518 5.3.2.4: Namf_EventExposure Notify.
+			IsNotification: true,
+		},
+		{
 			Name:    "ChargingNotification",
 			Method:  http.MethodPost,
 			Pattern: "/:notifyUri",
@@ -86,4 +94,12 @@ func (s *Server) HTTPChargingNotification(c *gin.Context) {
 	smContextRef := uriparts[1]
 
 	s.Processor().HandleChargingNotification(c, req, smContextRef)
+}
+
+// HTTPAmfEventNotification receives the reports of the one-time AMF event subscriptions made for
+// the access network information requested by the PCF (TS 29.512 clause 4.2.4.9). The SMF uses
+// the reports the AMF provides immediately, so later ones are only acknowledged.
+func (s *Server) HTTPAmfEventNotification(c *gin.Context) {
+	logger.PduSessLog.Debugf("AMF event notification for SM context[%s]", c.Params.ByName("smContextRef"))
+	c.Status(http.StatusNoContent)
 }
