@@ -112,3 +112,67 @@ func TestSendSMPolicyAssociationTerminationWithAccessNetworkInfo(t *testing.T) {
 		UeTimeZone:       "+08:00",
 	}, got)
 }
+
+var aniTestAmfProfile = models.Nrf_NFDisc_NFProfile{
+	NfInstanceId: "amf-unit-testing",
+	NfServices: []models.Nrf_NFDisc_NFService{{
+		ServiceName:     models.Nrf_NFMgmt_ServiceName_NAMF_EVTS,
+		NfServiceStatus: models.Nrf_NFMgmt_NFServiceStatus_REGISTERED,
+		Scheme:          models.UriScheme_HTTP,
+		IpEndPoints: []models.Nrf_NFMgmt_IpEndPoint{{
+			Ipv4Address: "127.0.0.18",
+			Transport:   models.Nrf_NFMgmt_TransportProtocol_TCP,
+			Port:        8000,
+		}},
+	}},
+}
+
+// TS 29.512 clause 4.2.4.9: the information the SMF does not have is requested from the AMF with a
+// one-time Namf_EventExposure subscription, reported immediately.
+func TestRequestAccessNetworkInfo(t *testing.T) {
+	c := newAniTestConsumer(t)
+	openapi.InterceptInnerHttp2Client(t, false)
+	gock.Flush()
+	t.Cleanup(gock.Off)
+	ueLocation := &models.UserLocation{NrLocation: &models.NrLocation{
+		Tai: &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
+	}}
+	var got models.Amf_EvtExpos_AmfCreateEventSubscription
+	gock.New("http://127.0.0.18:8000/namf-evts/v1").Post("/subscriptions").
+		AddMatcher(func(req *http.Request, _ *gock.Request) (bool, error) {
+			raw, err := io.ReadAll(req.Body)
+			if err != nil {
+				return false, err
+			}
+			return true, json.Unmarshal(raw, &got)
+		}).Reply(http.StatusCreated).JSON(models.Amf_EvtExpos_AmfCreatedEventSubscription{
+		SubscriptionId: "1",
+		ReportList: []models.Amf_EvtExpos_AmfEventReport{
+			{Type: models.Amf_EvtExpos_AmfEventType_LOCATION_REPORT, Location: ueLocation},
+			{Type: models.Amf_EvtExpos_AmfEventType_TIMEZONE_REPORT, Timezone: "+08:00"},
+		},
+	})
+
+	location, timeZone, err := c.RequestAccessNetworkInfo(&aniTestAmfProfile, "imsi-208930000001241",
+		"http://127.0.0.2:8000/nsmf-callback/v1/amf-events/ref", smf_context.AccessNetworkInfo{
+			Location: true, TimeZone: true,
+		})
+	require.NoError(t, err)
+	require.True(t, gock.IsDone())
+	require.Equal(t, ueLocation, location)
+	require.Equal(t, "+08:00", timeZone)
+	require.Equal(t, &models.Amf_EvtExpos_AmfEventSubscription{
+		EventList: []models.Amf_EvtExpos_AmfEvent{
+			{Type: models.Amf_EvtExpos_AmfEventType_LOCATION_REPORT, ImmediateFlag: true},
+			{Type: models.Amf_EvtExpos_AmfEventType_TIMEZONE_REPORT, ImmediateFlag: true},
+		},
+		EventNotifyUri: "http://127.0.0.2:8000/nsmf-callback/v1/amf-events/ref",
+		NfId:           smf_context.GetSelf().NfInstanceID,
+		Supi:           "imsi-208930000001241",
+		Options:        &models.Amf_EvtExpos_AmfEventMode{Trigger: models.Amf_EvtExpos_AmfEventTrigger_ONE_TIME},
+	}, got.Subscription)
+
+	_, _, err = c.RequestAccessNetworkInfo(&models.Nrf_NFDisc_NFProfile{}, "imsi-208930000001241", "",
+		smf_context.AccessNetworkInfo{TimeZone: true})
+	require.Error(t, err, "no AMF event exposure service")
+}

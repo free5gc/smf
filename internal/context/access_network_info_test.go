@@ -2,6 +2,7 @@ package context_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -14,6 +15,11 @@ var (
 	aniTestUeLocation     = &models.UserLocation{NrLocation: &models.NrLocation{
 		Tai:                      &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
 		AgeOfLocationInformation: 3,
+	}}
+	aniTestLocationTime    = time.Date(2026, 11, 28, 8, 0, 0, 0, time.UTC)
+	aniTestTimedUeLocation = &models.UserLocation{NrLocation: &models.NrLocation{
+		Tai:                 &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
+		UeLocationTimestamp: &aniTestLocationTime,
 	}}
 )
 
@@ -74,8 +80,10 @@ func TestAccessNetworkInfoReport(t *testing.T) {
 		name       string
 		suppFeat   string
 		ueLocation *models.UserLocation
+		noTimeZone bool
 		decision   *models.Pcf_SMPolCtrl_SmPolicyDecision
 		want       *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData
+		missing    smf_context.AccessNetworkInfo
 	}{
 		{
 			name:       "user location and time zone",
@@ -90,6 +98,17 @@ func TestAccessNetworkInfoReport(t *testing.T) {
 			},
 		},
 		{
+			name:       "user location with its time",
+			suppFeat:   smf_context.SmPolicySuppFeat,
+			ueLocation: aniTestTimedUeLocation,
+			decision:   anInfoDecision(models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO),
+			want: &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+				RepPolicyCtrlReqTriggers: anInfo,
+				UserLocationInfo:         aniTestTimedUeLocation,
+				UserLocationInfoTime:     &aniTestLocationTime,
+			},
+		},
+		{
 			name:     "user location not available",
 			suppFeat: smf_context.SmPolicySuppFeat,
 			decision: anInfoDecision(models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO),
@@ -97,6 +116,20 @@ func TestAccessNetworkInfoReport(t *testing.T) {
 				RepPolicyCtrlReqTriggers: anInfo,
 				ServingNetwork:           aniTestServingNetwork,
 			},
+			missing: smf_context.AccessNetworkInfo{Location: true},
+		},
+		{
+			name:       "time zone not available",
+			suppFeat:   smf_context.SmPolicySuppFeat,
+			ueLocation: aniTestUeLocation,
+			noTimeZone: true,
+			decision: anInfoDecision(models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO,
+				models.Pcf_SMPolCtrl_RequestedRuleDataType_MS_TIME_ZONE),
+			want: &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+				RepPolicyCtrlReqTriggers: anInfo,
+				UserLocationInfo:         aniTestUeLocation,
+			},
+			missing: smf_context.AccessNetworkInfo{TimeZone: true},
 		},
 		{
 			name:       "time zone only",
@@ -124,9 +157,14 @@ func TestAccessNetworkInfoReport(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			smContext := newAniTestSMContext(tc.ueLocation)
+			if tc.noTimeZone {
+				smContext.UeTimeZone = ""
+			}
 			smContext.RecordSmPolicyDecision(&models.Pcf_SMPolCtrl_SmPolicyDecision{SuppFeat: tc.suppFeat})
 			smContext.RecordSmPolicyDecision(tc.decision)
-			require.Equal(t, tc.want, smContext.AccessNetworkInfoReport(tc.decision))
+			report, missing := smContext.AccessNetworkInfoReport(tc.decision)
+			require.Equal(t, tc.want, report)
+			require.Equal(t, tc.missing, missing)
 		})
 	}
 
@@ -135,7 +173,8 @@ func TestAccessNetworkInfoReport(t *testing.T) {
 		smContext.RecordSmPolicyDecision(&models.Pcf_SMPolCtrl_SmPolicyDecision{SuppFeat: smf_context.SmPolicySuppFeat})
 		decision := anInfoDecision(models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO)
 		decision.PolicyCtrlReqTriggers = nil
-		require.Nil(t, smContext.AccessNetworkInfoReport(decision))
+		report, _ := smContext.AccessNetworkInfoReport(decision)
+		require.Nil(t, report)
 	})
 }
 
@@ -150,11 +189,34 @@ func TestSmPolicyDeleteData(t *testing.T) {
 		UeTimeZone:       "+08:00",
 	}, smContext.SmPolicyDeleteData())
 
+	smContext.UeLocation = aniTestTimedUeLocation
+	require.Equal(t, models.Pcf_SMPolCtrl_SmPolicyDeleteData{
+		UserLocationInfo:     aniTestTimedUeLocation,
+		UserLocationInfoTime: &aniTestLocationTime,
+		UeTimeZone:           "+08:00",
+	}, smContext.SmPolicyDeleteData(), "TS 29.512 clause 4.2.5.4: with the time of the location")
+
 	smContext.UeLocation = nil
 	require.Equal(t, models.Pcf_SMPolCtrl_SmPolicyDeleteData{
 		ServingNetwork: aniTestServingNetwork,
 		UeTimeZone:     "+08:00",
 	}, smContext.SmPolicyDeleteData())
+}
+
+// The information the AMF provides completes the report: the location replaces the serving network.
+func TestCompleteAccessNetworkInfoReport(t *testing.T) {
+	report := &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{ServingNetwork: aniTestServingNetwork}
+	smf_context.CompleteAccessNetworkInfoReport(report, aniTestTimedUeLocation, "+08:00")
+	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+		UserLocationInfo:     aniTestTimedUeLocation,
+		UserLocationInfoTime: &aniTestLocationTime,
+		UeTimeZone:           "+08:00",
+	}, report)
+
+	// Nothing from the AMF: the report is unchanged.
+	report = &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{ServingNetwork: aniTestServingNetwork}
+	smf_context.CompleteAccessNetworkInfoReport(report, nil, "")
+	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{ServingNetwork: aniTestServingNetwork}, report)
 }
 
 func TestUpdateAccessNetworkInfo(t *testing.T) {

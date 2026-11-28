@@ -281,6 +281,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	}
 	smContext.SMPolicyID = smPolicyID
 	smContext.RecordSmPolicyDecision(smPolicyDecision)
+	p.reportAccessNetworkInfo(smContext, smPolicyDecision)
 
 	// PDU　session create is a charging event
 	logger.PduSessLog.Infof("CHF Selection for SMContext SUPI[%s] PDUSessionID[%d]\n",
