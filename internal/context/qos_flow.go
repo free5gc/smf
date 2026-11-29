@@ -22,6 +22,9 @@ type QoSFlow struct {
 	QFI        uint8
 	QoSProfile *models.Pcf_SMPolCtrl_QosData
 	State      QoSFlowState
+	// QoS profile the AN enforces while a modification is pending (QoSFlowToBeModify), restored
+	// if the AN rejects the modification
+	previousQoSProfile *models.Pcf_SMPolCtrl_QosData
 }
 
 func NewQoSFlow(qfi uint8, qosModel *models.Pcf_SMPolCtrl_QosData) *QoSFlow {

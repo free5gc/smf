@@ -123,6 +123,7 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 			qfi := uint8(item.QosFlowIdentifier.Value)
 			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
 				qosFlow.State = QoSFlowSet
+				qosFlow.previousQoSProfile = nil
 			} else {
 				logger.PduSessLog.Warnf("PDU Session Resource Modify QFI[%d] not found in AdditionalQosFlows", qfi)
 			}
@@ -138,9 +139,9 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 			modification := false
 			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
 				// An established QoS flow whose modification failed is kept by the AN with its
-				// previous parameters.
+				// previous parameters, so they are restored (TS 29.512 clause 4.2.4.15).
 				if modification = qosFlow.State == QoSFlowToBeModify; modification {
-					qosFlow.State = QoSFlowSet
+					ctx.restoreQosFlow(qosFlow)
 				} else {
 					qosFlow.State = QoSFlowUnset
 				}

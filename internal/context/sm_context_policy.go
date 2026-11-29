@@ -68,8 +68,13 @@ func (c *SMContext) AddQosFlow(qfi uint8, qos *models.Pcf_SMPolCtrl_QosData) {
 	qosFlow := NewQoSFlow(qfi, qos)
 	if qosFlow != nil {
 		if existing := c.AdditionalQosFlows[qfi]; existing != nil && existing.State != QoSFlowUnset {
-			// An established QoS flow is modified, not set up.
+			// An established QoS flow is modified, not set up: the AN keeps enforcing its previous
+			// QoS profile until it accepts the modification.
 			qosFlow.State = QoSFlowToBeModify
+			qosFlow.previousQoSProfile = existing.QoSProfile
+			if existing.State == QoSFlowToBeModify {
+				qosFlow.previousQoSProfile = existing.previousQoSProfile
+			}
 		}
 		c.AdditionalQosFlows[qfi] = qosFlow
 	}
