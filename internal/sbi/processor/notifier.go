@@ -161,7 +161,8 @@ func (p *Processor) enforceSmPolicyDecision(
 // reportAccessNetworkInfo reports the access network information requested in an SM policy
 // decision, if any (subclause 4.2.4.9 in TS29512), then enforces the policies the PCF updated in
 // its response (subclause 4.2.4.2 in TS29512). The information the SMF does not have is requested
-// from the AMF first. It is sent asynchronously, without the SM context lock held by the caller.
+// from the AMF first, which provides it in its response or notifies it later. It is sent
+// asynchronously, without the SM context lock held by the caller.
 func (p *Processor) reportAccessNetworkInfo(
 	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
 ) {
@@ -169,26 +170,86 @@ func (p *Processor) reportAccessNetworkInfo(
 	if report == nil {
 		return
 	}
-	pcfProfile, smPolicyID, smContextRef := smContext.SelectedPCFProfile, smContext.SMPolicyID, smContext.Ref
+	pending := &smf_context.PendingAccessNetworkInfo{
+		Report: report, Missing: missing,
+		PcfProfile: smContext.SelectedPCFProfile, SmPolicyID: smContext.SMPolicyID,
+	}
+	if !missing.Location && !missing.TimeZone {
+		go p.sendAccessNetworkInfoReport(smContext.Ref, pending)
+		return
+	}
+	// The information the SMF does not have is requested from the AMF, which provides it in its
+	// response if available, or notifies it later: the report waits for it from now on, so that an
+	// early notification is not missed.
+	smContext.AddPendingAccessNetworkInfo(pending)
 	amfProfile, supi := smContext.AMFProfile, smContext.Supi
 	notifyURI := fmt.Sprintf("%s://%s:%d%s/amf-events/%s", smf_context.GetSelf().URIScheme,
 		smf_context.GetSelf().RegisterIPv4, smf_context.GetSelf().SBIPort, factory.SmfCallbackUriPrefix, smContext.Ref)
 	go func() {
-		if missing.Location || missing.TimeZone {
-			ueLocation, ueTimeZone, err := p.Consumer().RequestAccessNetworkInfo(&amfProfile, supi, notifyURI, missing)
-			if err != nil {
-				logger.PduSessLog.Warnf("Access network information from the AMF unavailable: %v", err)
-			}
-			smf_context.CompleteAccessNetworkInfoReport(report, ueLocation, ueTimeZone)
-		}
-		updated, err := p.Consumer().SendSMPolicyAssociationUpdateByAccessNetworkInfo(
-			&pcfProfile, smPolicyID, report)
+		ueLocation, ueTimeZone, err := p.Consumer().RequestAccessNetworkInfo(&amfProfile, supi, notifyURI, missing)
 		if err != nil {
-			logger.PduSessLog.Errorf("Report access network information failed: %v", err)
+			// Nothing to wait for: the report is sent with the information the SMF has.
+			logger.PduSessLog.Warnf("Access network information from the AMF unavailable: %v", err)
+			if stopWaitingAccessNetworkInfo(smContext, pending) {
+				p.sendAccessNetworkInfoReport(smContext.Ref, pending)
+			}
 			return
 		}
-		p.enforceSmPolicyUpdateResponse(smContextRef, updated)
+		p.completeAccessNetworkInfo(smContext, ueLocation, ueTimeZone)
 	}()
+}
+
+// HandleAmfEventNotification handles the notification of a one-time AMF event subscription made for
+// the access network information the AMF could not provide immediately (TS 29.512 clause 4.2.4.9):
+// the reports waiting for it are completed and sent to the PCF.
+func (p *Processor) HandleAmfEventNotification(
+	c *gin.Context, smContextRef string, notification models.Amf_EvtExpos_AmfEventNotification,
+) {
+	smContext := smf_context.GetSMContextByRef(smContextRef)
+	if smContext == nil {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	ueLocation, ueTimeZone := smf_context.AccessNetworkInfoFromAmfReports(notification.ReportList)
+	p.completeAccessNetworkInfo(smContext, ueLocation, ueTimeZone)
+	c.Status(http.StatusNoContent)
+}
+
+// completeAccessNetworkInfo completes the access network information reports of the SM context
+// waiting for the AMF, and sends those that are complete.
+func (p *Processor) completeAccessNetworkInfo(
+	smContext *smf_context.SMContext, ueLocation *models.UserLocation, ueTimeZone string,
+) {
+	smContext.SMLock.Lock()
+	completed := smContext.CompletePendingAccessNetworkInfo(ueLocation, ueTimeZone)
+	smContext.SMLock.Unlock()
+	for _, pending := range completed {
+		go p.sendAccessNetworkInfoReport(smContext.Ref, pending)
+	}
+}
+
+// stopWaitingAccessNetworkInfo removes pending from the reports of the SM context waiting for the
+// AMF, and reports whether it was still waiting.
+func stopWaitingAccessNetworkInfo(
+	smContext *smf_context.SMContext, pending *smf_context.PendingAccessNetworkInfo,
+) bool {
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+	return smContext.RemovePendingAccessNetworkInfo(pending)
+}
+
+// sendAccessNetworkInfoReport sends an access network information report to the PCF, without the
+// SM context lock held, and enforces the policies the PCF updated in its response.
+func (p *Processor) sendAccessNetworkInfoReport(
+	smContextRef string, pending *smf_context.PendingAccessNetworkInfo,
+) {
+	updated, err := p.Consumer().SendSMPolicyAssociationUpdateByAccessNetworkInfo(
+		&pending.PcfProfile, pending.SmPolicyID, pending.Report)
+	if err != nil {
+		logger.PduSessLog.Errorf("Report access network information failed: %v", err)
+		return
+	}
+	p.enforceSmPolicyUpdateResponse(smContextRef, updated)
 }
 
 func SendUpPathChgEventExposureNotification(

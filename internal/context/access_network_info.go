@@ -189,3 +189,77 @@ func (c *SMContext) SmPolicyDeleteData() models.Pcf_SMPolCtrl_SmPolicyDeleteData
 	deleteData.UeTimeZone = c.PolicyUeTimeZone()
 	return deleteData
 }
+
+// PendingAccessNetworkInfo is an access network information report waiting for the information the
+// AMF could not provide immediately, which it notifies later (TS 29.512 clause 4.2.4.9).
+type PendingAccessNetworkInfo struct {
+	Report  *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData
+	Missing AccessNetworkInfo
+	// PCF to report to, copied so that the report can be sent without the SM context lock
+	PcfProfile models.Nrf_NFDisc_NFProfile
+	SmPolicyID string
+}
+
+// AddPendingAccessNetworkInfo keeps report until the missing information is provided.
+func (c *SMContext) AddPendingAccessNetworkInfo(pending *PendingAccessNetworkInfo) {
+	c.pendingAccessNetworkInfo = append(c.pendingAccessNetworkInfo, pending)
+}
+
+// RemovePendingAccessNetworkInfo stops waiting for the information of pending, and reports whether
+// it was still waiting.
+func (c *SMContext) RemovePendingAccessNetworkInfo(pending *PendingAccessNetworkInfo) bool {
+	for i, p := range c.pendingAccessNetworkInfo {
+		if p == pending {
+			c.pendingAccessNetworkInfo = slices.Delete(c.pendingAccessNetworkInfo, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+// CompletePendingAccessNetworkInfo completes the pending reports with the UE location and time zone
+// provided by the AMF, keeps them current in the SM context, and returns the reports that are no
+// longer missing any information, which are not pending anymore.
+func (c *SMContext) CompletePendingAccessNetworkInfo(
+	ueLocation *models.UserLocation, ueTimeZone string,
+) []*PendingAccessNetworkInfo {
+	c.UpdateAccessNetworkInfo(ueLocation, ueTimeZone)
+	var completed []*PendingAccessNetworkInfo
+	c.pendingAccessNetworkInfo = slices.DeleteFunc(c.pendingAccessNetworkInfo,
+		func(pending *PendingAccessNetworkInfo) bool {
+			if pending.Missing.Location && ueLocation != nil {
+				CompleteAccessNetworkInfoReport(pending.Report, ueLocation, "")
+				pending.Missing.Location = false
+			}
+			if pending.Missing.TimeZone && ueTimeZone != "" {
+				CompleteAccessNetworkInfoReport(pending.Report, nil, ueTimeZone)
+				pending.Missing.TimeZone = false
+			}
+			if pending.Missing.Location || pending.Missing.TimeZone {
+				return false
+			}
+			completed = append(completed, pending)
+			return true
+		})
+	return completed
+}
+
+// AccessNetworkInfoFromAmfReports returns the UE location and time zone of AMF event reports
+// (LOCATION_REPORT and TIMEZONE_REPORT, TS 29.518 clause 6.2.6.2.5).
+func AccessNetworkInfoFromAmfReports(
+	reports []models.Amf_EvtExpos_AmfEventReport,
+) (ueLocation *models.UserLocation, ueTimeZone string) {
+	for _, report := range reports {
+		switch report.Type {
+		case models.Amf_EvtExpos_AmfEventType_LOCATION_REPORT:
+			if report.Location != nil {
+				ueLocation = report.Location
+			}
+		case models.Amf_EvtExpos_AmfEventType_TIMEZONE_REPORT:
+			if report.Timezone != "" {
+				ueTimeZone = report.Timezone
+			}
+		}
+	}
+	return ueLocation, ueTimeZone
+}
