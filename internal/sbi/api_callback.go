@@ -96,10 +96,23 @@ func (s *Server) HTTPChargingNotification(c *gin.Context) {
 	s.Processor().HandleChargingNotification(c, req, smContextRef)
 }
 
-// HTTPAmfEventNotification receives the reports of the one-time AMF event subscriptions made for
-// the access network information requested by the PCF (TS 29.512 clause 4.2.4.9). The SMF uses
-// the reports the AMF provides immediately, so later ones are only acknowledged.
+// HTTPAmfEventNotification receives the notifications of the one-time AMF event subscriptions made
+// for the access network information requested by the PCF (TS 29.512 clause 4.2.4.9), when the AMF
+// could not provide it immediately.
 func (s *Server) HTTPAmfEventNotification(c *gin.Context) {
-	logger.PduSessLog.Debugf("AMF event notification for SM context[%s]", c.Params.ByName("smContextRef"))
-	c.Status(http.StatusNoContent)
+	var notification models.Amf_EvtExpos_AmfEventNotification
+	reqBody, err := c.GetRawData()
+	if err == nil {
+		err = openapi.Deserialize(&notification, reqBody, c.ContentType())
+	}
+	if err != nil {
+		logger.PduSessLog.Warnf("AMF event notification: %v", err)
+		c.JSON(http.StatusBadRequest, models.ProblemDetails{
+			Status: http.StatusBadRequest,
+			Cause:  "MANDATORY_IE_INCORRECT",
+			Detail: err.Error(),
+		})
+		return
+	}
+	s.Processor().HandleAmfEventNotification(c, c.Params.ByName("smContextRef"), notification)
 }

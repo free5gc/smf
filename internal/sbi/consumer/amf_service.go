@@ -137,13 +137,7 @@ func (s *namfService) RequestAccessNetworkInfo(amfProfile *models.Nrf_NFDisc_NFP
 	if rsp == nil || rsp.Amf_EvtExpos_AmfCreatedEventSubscription == nil {
 		return nil, "", nil
 	}
-	for _, report := range rsp.Amf_EvtExpos_AmfCreatedEventSubscription.ReportList {
-		switch report.Type {
-		case models.Amf_EvtExpos_AmfEventType_LOCATION_REPORT:
-			ueLocation = report.Location
-		case models.Amf_EvtExpos_AmfEventType_TIMEZONE_REPORT:
-			ueTimeZone = report.Timezone
-		}
-	}
+	ueLocation, ueTimeZone = smf_context.AccessNetworkInfoFromAmfReports(
+		rsp.Amf_EvtExpos_AmfCreatedEventSubscription.ReportList)
 	return ueLocation, ueTimeZone, nil
 }

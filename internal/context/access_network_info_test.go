@@ -251,3 +251,45 @@ func TestPolicyUserLocationNormalizesAge(t *testing.T) {
 	require.Equal(t, int32(-1), smContext.UeLocation.NrLocation.AgeOfLocationInformation,
 		"the SM context keeps the received location")
 }
+
+func TestAccessNetworkInfoFromAmfReports(t *testing.T) {
+	location := &models.UserLocation{NrLocation: &models.NrLocation{
+		Tai: &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
+	}}
+	ueLocation, ueTimeZone := smf_context.AccessNetworkInfoFromAmfReports([]models.Amf_EvtExpos_AmfEventReport{
+		{Type: models.Amf_EvtExpos_AmfEventType_LOCATION_REPORT, Location: location},
+		{Type: models.Amf_EvtExpos_AmfEventType_TIMEZONE_REPORT, Timezone: "+08:00"},
+		{Type: models.Amf_EvtExpos_AmfEventType_REACHABILITY_REPORT},
+	})
+	require.Equal(t, location, ueLocation)
+	require.Equal(t, "+08:00", ueTimeZone)
+
+	ueLocation, ueTimeZone = smf_context.AccessNetworkInfoFromAmfReports(nil)
+	require.Nil(t, ueLocation)
+	require.Empty(t, ueTimeZone)
+}
+
+// A report waits until the AMF provides all the missing information, possibly in several
+// notifications (TS 29.512 clause 4.2.4.9).
+func TestCompletePendingAccessNetworkInfo(t *testing.T) {
+	c := &smf_context.SMContext{Smf_PDUSess_SmContextCreateData: &models.Smf_PDUSess_SmContextCreateData{}}
+	pending := &smf_context.PendingAccessNetworkInfo{
+		Report:  &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{},
+		Missing: smf_context.AccessNetworkInfo{Location: true, TimeZone: true},
+	}
+	c.AddPendingAccessNetworkInfo(pending)
+
+	require.Empty(t, c.CompletePendingAccessNetworkInfo(nil, "+08:00"), "the location is still missing")
+	require.Equal(t, "+08:00", pending.Report.UeTimeZone)
+
+	location := &models.UserLocation{NrLocation: &models.NrLocation{
+		Tai: &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
+	}}
+	require.Equal(t, []*smf_context.PendingAccessNetworkInfo{pending},
+		c.CompletePendingAccessNetworkInfo(location, ""))
+	require.NotNil(t, pending.Report.UserLocationInfo)
+	require.Equal(t, location, c.UeLocation, "kept current in the SM context")
+
+	require.Empty(t, c.CompletePendingAccessNetworkInfo(location, "+08:00"), "no longer pending")
+	require.False(t, c.RemovePendingAccessNetworkInfo(pending))
+}
