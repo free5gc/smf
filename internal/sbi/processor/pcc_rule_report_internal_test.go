@@ -247,12 +247,16 @@ func TestQosFlowFailedToModifyIsReportedToPCF(t *testing.T) {
 func TestQosFlowModificationRejectedKeepsPccRulesActive(t *testing.T) {
 	p, sm, pcf := newRuleReportTestSession(t)
 	sm.AdditionalQosFlows[2].State = smf_context.QoSFlowSet
-	// The PCF modifies the QoS of the established QoS flow.
-	sm.AddQosFlow(2, &models.Pcf_SMPolCtrl_QosData{
-		QosId:  ruleReportTestQosID,
-		Var5qi: 8,
-		Arp:    &models.Arp{PriorityLevel: 8},
-	})
+	previous := sm.QosDatas[ruleReportTestQosID]
+	// The PCF modifies the QoS of the established QoS flow from 5QI 9 to 8.
+	modified := func() *models.Pcf_SMPolCtrl_SmPolicyDecision {
+		return &models.Pcf_SMPolCtrl_SmPolicyDecision{
+			QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{ruleReportTestQosID: {
+				QosId: ruleReportTestQosID, Var5qi: 8, Arp: &models.Arp{PriorityLevel: 8},
+			}},
+		}
+	}
+	require.NoError(t, sm.ApplyPccRules(modified()))
 	require.Equal(t, smf_context.QoSFlowToBeModify, sm.AdditionalQosFlows[2].State)
 
 	transfer, err := ngapie.MarshalBinary(&ngapie.PDUSessionResourceModifyResponseTransfer{
@@ -279,7 +283,31 @@ func TestQosFlowModificationRejectedKeepsPccRulesActive(t *testing.T) {
 		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
 		FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
 	}}, pcf.received()[0].RuleReports)
+
+	// The previous QoS is retained (TS 29.512 clause 4.2.4.15): the QoS flow is kept by the AN
+	// with 5QI 9, which the SMF stores again.
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
 	require.Equal(t, smf_context.QoSFlowSet, sm.AdditionalQosFlows[2].State, "kept by the AN")
+	require.Equal(t, previous, sm.AdditionalQosFlows[2].QoSProfile)
+	require.Equal(t, previous, sm.QosDatas[ruleReportTestQosID])
+
+	// So the PCF provisioning the rejected QoS again modifies the QoS flow again.
+	require.NoError(t, sm.ApplyPccRules(modified()))
+	require.Equal(t, smf_context.QoSFlowToBeModify, sm.AdditionalQosFlows[2].State)
+	buf, err := smf_context.BuildPDUSessionResourceModifyRequestTransfer(sm)
+	require.NoError(t, err)
+	var request ngapie.PDUSessionResourceModifyRequestTransfer
+	require.NoError(t, ngapie.UnmarshalBinary(buf, &request))
+	var qfis []int64
+	for _, ie := range request.ProtocolIEs.List {
+		if ie.QosFlowAddOrModifyRequestList != nil {
+			for _, item := range ie.QosFlowAddOrModifyRequestList.List {
+				qfis = append(qfis, item.QosFlowIdentifier.Value)
+			}
+		}
+	}
+	require.Equal(t, []int64{2}, qfis, "QFI 2 is in the add-or-modify list again")
 }
 
 // A new PCC rule with neither flow information nor application identifier is reported with

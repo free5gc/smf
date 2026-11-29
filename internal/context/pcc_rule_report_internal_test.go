@@ -116,4 +116,11 @@ func TestAddQosFlowModifiesEstablishedFlow(t *testing.T) {
 	c.AddQosFlow(2, &models.Pcf_SMPolCtrl_QosData{QosId: "QosId-2", Var5qi: 7})
 	require.Equal(t, QoSFlowToBeModify, c.AdditionalQosFlows[2].State)
 	require.Equal(t, int32(7), c.AdditionalQosFlows[2].QoSProfile.Var5qi)
+
+	// Modified again before the AN answers: the QoS the AN enforces is still the one it accepted.
+	c.AddQosFlow(2, &models.Pcf_SMPolCtrl_QosData{QosId: "QosId-2", Var5qi: 6})
+	require.Equal(t, QoSFlowToBeModify, c.AdditionalQosFlows[2].State)
+	c.restoreQosFlow(c.AdditionalQosFlows[2])
+	require.Equal(t, QoSFlowSet, c.AdditionalQosFlows[2].State)
+	require.Equal(t, int32(8), c.AdditionalQosFlows[2].QoSProfile.Var5qi)
 }

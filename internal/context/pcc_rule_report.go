@@ -92,6 +92,22 @@ type failedQosFlow struct {
 	modification bool
 }
 
+// restoreQosFlow restores the QoS profile an established QoS flow had before a modification the
+// AN rejected, in the QoS flow and in the QoS data of the SM policy, so that the SMF state matches
+// what the AN enforces and a later provisioning of the rejected QoS is a modification again.
+func (c *SMContext) restoreQosFlow(qosFlow *QoSFlow) {
+	qosFlow.State = QoSFlowSet
+	previous := qosFlow.previousQoSProfile
+	qosFlow.previousQoSProfile = nil
+	if previous == nil {
+		return
+	}
+	qosFlow.QoSProfile = previous
+	if _, ok := c.QosDatas[previous.QosId]; ok {
+		c.QosDatas[previous.QosId] = previous
+	}
+}
+
 // recordFailedQosFlow keeps a QoS flow the AN failed to set up or modify, to report its PCC rules.
 func (c *SMContext) recordFailedQosFlow(qfi uint8, modification bool) {
 	c.failedQosFlows = append(c.failedQosFlows, failedQosFlow{qfi: qfi, modification: modification})
