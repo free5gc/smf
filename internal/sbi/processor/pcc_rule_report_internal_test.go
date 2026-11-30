@@ -569,3 +569,110 @@ func TestApplyPccRulesFailureReleasesPartlyActivatedDataPath(t *testing.T) {
 	require.NoError(t, err, "the PDR of the uplink tunnel is released")
 	allocated = append(allocated, pdr)
 }
+
+// A decision removing a PCC rule and adding a PCC rule that fails still removes the PCC rule and
+// its QoS data: the removal of a PCC rule shall never fail (TS 29.512 clauses 4.2.3.16 and
+// 4.2.4.15). Only the failing PCC rule is reported.
+func TestPolicyUpdateNotifyRemovalIsEnforcedWhenAnotherRuleFails(t *testing.T) {
+	for range 20 { // PCC rules are processed in map order
+		p, sm, _ := newRuleReportTestSession(t)
+		removedPath := sm.PCCRules[ruleReportTestPccRule].Datapath
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+		p.HandleSMPolicyUpdateNotify(c, models.Pcf_SMPolCtrl_SmPolicyNotification{
+			SmPolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{
+				PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
+					ruleReportTestPccRule: nil,
+					"PccRuleId-3": {
+						PccRuleId: "PccRuleId-3", Precedence: 101,
+						RefQosData: []string{"QosId-unknown"},
+						FlowInfos: []models.Pcf_SMPolCtrl_FlowInformation{{
+							FlowDescription: "permit out 17 from 192.0.2.203/32 9999 to assigned",
+						}},
+					},
+				},
+				QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{ruleReportTestQosID: nil},
+			},
+		}, sm.Ref)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		var report models.Pcf_SMPolCtrl_ErrorReport
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &report))
+		require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+			PccRuleIds:  []string{"PccRuleId-3"},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+		}}, report.RuleReports)
+
+		sm.SMLock.Lock()
+		require.NotContains(t, sm.PCCRules, ruleReportTestPccRule, "the removed PCC rule is not enforced")
+		require.NotContains(t, sm.PCCRules, "PccRuleId-3")
+		require.Contains(t, sm.DataPathToBeRemoved, removedPath.PathID,
+			"its rules are removed from the UPF with the next PFCP modification")
+		require.NotContains(t, sm.AdditionalQosFlows, uint8(2), "the QoS data is deleted")
+		sm.SMLock.Unlock()
+	}
+}
+
+// The AN rejects a whole PDU session resource modification (PDU Session Resource Modify
+// Unsuccessful Transfer, TS 38.413 clause 8.2.3.2): the PCC rules of the QoS flows to set up are
+// reported INACTIVE, those of the established QoS flows to modify ACTIVE, with their previous QoS
+// restored (TS 29.512 clause 4.2.4.15).
+func TestQosFlowModifyUnsuccessfulIsReportedToPCF(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	sm.AdditionalQosFlows[2].State = smf_context.QoSFlowSet
+	previous := sm.QosDatas[ruleReportTestQosID]
+	// The PCF modifies the QoS of the established QoS flow 2 and adds a PCC rule with a new QoS flow.
+	require.NoError(t, sm.ApplyPccRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{"PccRuleId-3": {
+			PccRuleId: "PccRuleId-3", Precedence: 101, RefQosData: []string{"QosId-3"},
+			FlowInfos: []models.Pcf_SMPolCtrl_FlowInformation{{
+				FlowDescription: "permit out 17 from 192.0.2.203/32 9999 to assigned",
+			}},
+		}},
+		QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{
+			ruleReportTestQosID: {QosId: ruleReportTestQosID, Var5qi: 8, Arp: &models.Arp{PriorityLevel: 8}},
+			"QosId-3":           {QosId: "QosId-3", Var5qi: 7, Arp: &models.Arp{PriorityLevel: 8}},
+		},
+	}))
+	newQFI := sm.PCCRules["PccRuleId-3"].QFI
+	require.Equal(t, smf_context.QoSFlowToBeModify, sm.AdditionalQosFlows[2].State)
+	require.Equal(t, smf_context.QoSFlowUnset, sm.AdditionalQosFlows[newQFI].State)
+
+	transfer, err := ngapie.MarshalBinary(&ngapie.PDUSessionResourceModifyUnsuccessfulTransfer{
+		Cause: &ngapie.Cause{Choice: &ngapie.CauseRadioNetwork{
+			Value: ngapie.CauseRadioNetworkPresentUnspecified,
+		}},
+	})
+	require.NoError(t, err)
+	rec := ueQosModUpdateSMContext(t, p, sm, models.UpdateSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+			N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL,
+			N2SmInfo:     &models.RefToBinaryData{ContentId: "N2"},
+		},
+		BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "N2", Content: transfer},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{
+		{
+			PccRuleIds:  []string{"PccRuleId-3"},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+		},
+		{
+			PccRuleIds:  []string{ruleReportTestPccRule},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+		},
+	}, pcf.received()[0].RuleReports)
+
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	require.Equal(t, smf_context.QoSFlowSet, sm.AdditionalQosFlows[2].State, "kept by the AN")
+	require.Equal(t, previous, sm.AdditionalQosFlows[2].QoSProfile)
+	require.Equal(t, previous, sm.QosDatas[ruleReportTestQosID])
+}

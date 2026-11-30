@@ -804,6 +804,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			smContext.Log.Errorf("Handle PDUSessionResourceModifyResponseTransfer failed: %+v", err)
 		}
 		p.reportQosFlowFailures(smContext)
+	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL:
+		if err = smf_context.HandlePDUSessionResourceModifyUnsuccessfulTransfer(
+			relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
+			smContext.Log.Errorf("Handle PDUSessionResourceModifyUnsuccessfulTransfer failed: %+v", err)
+		}
+		p.reportQosFlowFailures(smContext)
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND:
 		// This handler only processes changes in the number of tunnels:
 		// 1. Single tunnel to dual tunnels (1->2)
