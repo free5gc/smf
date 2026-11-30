@@ -58,3 +58,21 @@ func TestSelectNFServices(t *testing.T) {
 		})
 	}
 }
+
+// An NF of free5GC v4.3.0 (util v1.4.6) registers a full URL as apiPrefix
+// together with valid ipEndPoints. Such a service is skipped, also when it has
+// the higher priority.
+func TestSelectNFServiceSkipsAbsoluteAPIPrefix(t *testing.T) {
+	legacy := testUDM("udm-legacy", 1, "10.0.0.9", testUECM)
+	legacy.NfServices[0].ApiPrefix = "http://10.0.0.9:8000"
+	current := testUDM("udm-current", 2, "10.0.0.2", testUECM)
+
+	udm, uri := util.SelectNFService([]models.Nrf_NFDisc_NFProfile{legacy, current}, testUECM)
+	require.NotNil(t, udm)
+	require.Equal(t, "udm-current", udm.NfInstanceId)
+	require.Equal(t, "http://10.0.0.2:8000", uri)
+
+	udm, uri = util.SelectNFService([]models.Nrf_NFDisc_NFProfile{legacy}, testUECM)
+	require.Nil(t, udm)
+	require.Empty(t, uri)
+}
