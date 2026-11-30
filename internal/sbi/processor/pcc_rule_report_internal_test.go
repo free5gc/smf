@@ -3,9 +3,11 @@ package processor
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -346,4 +348,170 @@ func mustModifyResponse(t *testing.T) []byte {
 	})
 	require.NoError(t, err)
 	return transfer
+}
+
+// pccRulesState is what ApplyPccRules changes in an SM context, to check that a decision that
+// fails leaves it unchanged.
+type pccRulesState struct {
+	pccRules    map[string]*smf_context.PCCRule
+	datapaths   map[string]*smf_context.DataPath
+	pathPool    []int64
+	toBeRemoved int
+	qosFlows    map[uint8]*smf_context.QoSFlow
+	qosDatas    map[string]*models.Pcf_SMPolCtrl_QosData
+	pdrStates   []smf_context.RuleState
+}
+
+func capturePccRulesState(sm *smf_context.SMContext) pccRulesState {
+	state := pccRulesState{
+		pccRules:    maps.Clone(sm.PCCRules),
+		datapaths:   make(map[string]*smf_context.DataPath),
+		toBeRemoved: len(sm.DataPathToBeRemoved),
+		qosFlows:    maps.Clone(sm.AdditionalQosFlows),
+		qosDatas:    maps.Clone(sm.QosDatas),
+	}
+	for id, pcc := range sm.PCCRules {
+		state.datapaths[id] = pcc.Datapath
+		for node := pcc.Datapath.FirstDPNode; node != nil; node = node.Next() {
+			for _, tunnel := range []*smf_context.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+				if tunnel != nil && tunnel.PDR != nil {
+					state.pdrStates = append(state.pdrStates, tunnel.PDR.State)
+				}
+			}
+		}
+	}
+	state.pathPool = slices.Sorted(maps.Keys(sm.Tunnel.DataPathPool))
+	return state
+}
+
+// A decision modifying an installed PCC rule and adding a PCC rule that fails leaves the SM
+// context unchanged, whatever the order the PCC rules are processed in: the modified PCC rule
+// keeps its previous definition, as reported (TS 29.512 clauses 4.2.3.16 and 4.2.4.15).
+func TestApplyPccRulesFailureLeavesInstalledRulesUnchanged(t *testing.T) {
+	failing := map[string]struct {
+		rule     *models.Pcf_SMPolCtrl_PccRule
+		trafCont map[string]*models.Pcf_SMPolCtrl_TrafficControlData
+		qos      map[string]*models.Pcf_SMPolCtrl_QosData
+		code     models.Pcf_SMPolCtrl_FailureCode
+	}{
+		// found before anything is changed
+		"unknown QoS data": {
+			rule: &models.Pcf_SMPolCtrl_PccRule{
+				PccRuleId: "PccRuleId-3", Precedence: 101, RefQosData: []string{"QosId-unknown"},
+				FlowInfos: []models.Pcf_SMPolCtrl_FlowInformation{{
+					FlowDescription: "permit out 17 from 192.0.2.203/32 9999 to assigned",
+				}},
+			},
+			code: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+		},
+		"application without PFD": {
+			rule: &models.Pcf_SMPolCtrl_PccRule{PccRuleId: "PccRuleId-3", Precedence: 101, AppId: "app-unknown"},
+			code: models.Pcf_SMPolCtrl_FailureCode_APP_ID_ERR,
+		},
+		// found while its data path is created, after the other PCC rule may have been modified
+		"no user plane path": {
+			rule: &models.Pcf_SMPolCtrl_PccRule{
+				PccRuleId: "PccRuleId-3", Precedence: 101,
+				RefQosData: []string{"QosId-3"}, RefTcData: []string{"TcId-3"},
+				FlowInfos: []models.Pcf_SMPolCtrl_FlowInformation{{
+					FlowDescription: "permit out 17 from 192.0.2.203/32 9999 to assigned",
+				}},
+			},
+			trafCont: map[string]*models.Pcf_SMPolCtrl_TrafficControlData{"TcId-3": {
+				TcId: "TcId-3", RouteToLocs: []models.RouteToLocation{{Dnai: "dnai-unknown"}},
+			}},
+			qos: map[string]*models.Pcf_SMPolCtrl_QosData{"QosId-3": {
+				QosId: "QosId-3", Var5qi: 7, Arp: &models.Arp{PriorityLevel: 8},
+			}},
+			code: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+		},
+	}
+	for name, failure := range failing {
+		t.Run(name, func(t *testing.T) {
+			// PCC rules are processed in map order: repeat to cover both orders.
+			for range 20 {
+				_, sm, _ := newRuleReportTestSession(t)
+				sm.AdditionalQosFlows[2].State = smf_context.QoSFlowSet
+				installed := *sm.PCCRules[ruleReportTestPccRule].Pcf_SMPolCtrl_PccRule
+				installed.FlowInfos = []models.Pcf_SMPolCtrl_FlowInformation{{
+					FlowDescription: "permit out 17 from 192.0.2.202/32 9999 to assigned",
+				}}
+				qosDecs := map[string]*models.Pcf_SMPolCtrl_QosData{ruleReportTestQosID: {
+					QosId: ruleReportTestQosID, Var5qi: 8, Arp: &models.Arp{PriorityLevel: 8},
+				}}
+				maps.Copy(qosDecs, failure.qos)
+				decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+					PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
+						ruleReportTestPccRule: &installed,
+						"PccRuleId-3":         failure.rule,
+					},
+					QosDecs:       qosDecs,
+					TraffContDecs: failure.trafCont,
+				}
+				before := capturePccRulesState(sm)
+
+				err := sm.ApplyPccRules(decision)
+
+				var ruleErr *smf_context.PccRuleError
+				require.ErrorAs(t, err, &ruleErr)
+				require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{
+					{
+						PccRuleIds:  []string{"PccRuleId-3"},
+						RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+						FailureCode: failure.code,
+					},
+					{
+						PccRuleIds:  []string{ruleReportTestPccRule},
+						RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
+						FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+					},
+				}, ruleErr.RuleReports)
+				require.Equal(t, before, capturePccRulesState(sm), "the SM context is unchanged")
+				require.Equal(t, int32(9), sm.AdditionalQosFlows[2].QoSProfile.Var5qi)
+
+				// Without the failing PCC rule, the modification is enforced.
+				delete(decision.PccRules, "PccRuleId-3")
+				require.NoError(t, sm.ApplyPccRules(decision))
+				require.Equal(t, smf_context.QoSFlowToBeModify, sm.AdditionalQosFlows[2].State)
+				require.Equal(t, int32(8), sm.AdditionalQosFlows[2].QoSProfile.Var5qi)
+				require.Len(t, sm.DataPathToBeRemoved, 1, "the previous data path is retired")
+				sm.PostRemoveDataPath()
+			}
+		})
+	}
+}
+
+// A decision modifying the QoS data a PCC rule refers to and adding a PCC rule that fails reports
+// the modified PCC rule too, which keeps its previous definition.
+func TestApplyPccRulesFailureReportsRulesModifiedByTheirData(t *testing.T) {
+	_, sm, _ := newRuleReportTestSession(t)
+	before := capturePccRulesState(sm)
+
+	err := sm.ApplyPccRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{"PccRuleId-3": {
+			PccRuleId: "PccRuleId-3", Precedence: 101, RefQosData: []string{"QosId-unknown"},
+			FlowInfos: []models.Pcf_SMPolCtrl_FlowInformation{{
+				FlowDescription: "permit out 17 from 192.0.2.203/32 9999 to assigned",
+			}},
+		}},
+		QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{ruleReportTestQosID: {
+			QosId: ruleReportTestQosID, Var5qi: 8, Arp: &models.Arp{PriorityLevel: 8},
+		}},
+	})
+
+	var ruleErr *smf_context.PccRuleError
+	require.ErrorAs(t, err, &ruleErr)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{
+		{
+			PccRuleIds:  []string{"PccRuleId-3"},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+		},
+		{
+			PccRuleIds:  []string{ruleReportTestPccRule},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+		},
+	}, ruleErr.RuleReports)
+	require.Equal(t, before, capturePccRulesState(sm))
 }

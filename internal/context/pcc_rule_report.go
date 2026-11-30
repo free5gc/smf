@@ -27,12 +27,13 @@ type ruleFailure struct {
 
 // newPccRuleError reports the PCC rules of decision that are not enforced because the PCC rule
 // failedID failed with failure. The SMF enforces the PCC rules of a decision all together (an
-// implementation limitation: partial enforcement is not supported), so that the other PCC rules
-// provisioned in decision are not enforced either. A PCC rule that was
-// installed before keeps its previous definition (ruleStatus ACTIVE); a new PCC rule is not
-// installed (ruleStatus INACTIVE).
+// implementation limitation: partial enforcement is not supported), and leaves the SM context as
+// it was, so that the other PCC rules provisioned in decision, and the PCC rules installed before
+// that decision modifies through the data they refer to (modified), are not enforced either. A
+// PCC rule that was installed before keeps its previous definition (ruleStatus ACTIVE); a new PCC
+// rule is not installed (ruleStatus INACTIVE).
 func (c *SMContext) newPccRuleError(
-	decision *models.Pcf_SMPolCtrl_SmPolicyDecision, failedID string, failure ruleFailure,
+	decision *models.Pcf_SMPolCtrl_SmPolicyDecision, modified []string, failedID string, failure ruleFailure,
 ) *PccRuleError {
 	status := func(id string) models.Pcf_SMPolCtrl_RuleStatus {
 		if c.PCCRules[id] != nil {
@@ -50,6 +51,11 @@ func (c *SMContext) newPccRuleError(
 	var others []string
 	for id, rule := range decision.PccRules {
 		if rule != nil && id != failedID {
+			others = append(others, id)
+		}
+	}
+	for _, id := range modified {
+		if id != failedID {
 			others = append(others, id)
 		}
 	}
