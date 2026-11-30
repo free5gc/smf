@@ -708,6 +708,8 @@ func (c *SMContext) CreatePccRuleDataPath(pccRule *PCCRule,
 	}
 	binding := PathQoSBinding{QFI: qfi, QosData: qosData}
 	if err := createdDataPath.ActivateTunnelAndPDR(c, uint32(pccRule.Precedence), binding); err != nil {
+		// The rules of the partly activated data path are not to be provided to the UPF.
+		c.releaseDataPath(createdDataPath)
 		return err
 	}
 	pccRule.SetQFI(qfi)

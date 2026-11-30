@@ -515,3 +515,57 @@ func TestApplyPccRulesFailureReportsRulesModifiedByTheirData(t *testing.T) {
 	}, ruleErr.RuleReports)
 	require.Equal(t, before, capturePccRulesState(sm))
 }
+
+// A data path partly activated for a PCC rule that fails (here, no PDR left for its downlink
+// tunnel) is released: its PDRs are not provided to the UPF with the next PFCP modification.
+func TestApplyPccRulesFailureReleasesPartlyActivatedDataPath(t *testing.T) {
+	_, sm, _ := newRuleReportTestSession(t)
+	var upf *smf_context.UPF
+	for _, node := range smf_context.GetUserPlaneInformation().UPFs {
+		upf = node.UPF
+	}
+	pfcpPDRs := func() []uint16 {
+		return slices.Sorted(maps.Keys(sm.PFCPContext[ruleReportTestUPF].PDRs))
+	}
+	before := pfcpPDRs()
+
+	// Leave a single PDR available on the UPF: the uplink tunnel gets it, not the downlink one.
+	var allocated []*smf_context.PDR
+	t.Cleanup(func() {
+		for _, pdr := range allocated {
+			require.NoError(t, upf.RemoveFAR(pdr.FAR))
+			require.NoError(t, upf.RemovePDR(pdr))
+		}
+	})
+	for {
+		pdr, err := upf.AddPDR()
+		if err != nil {
+			break
+		}
+		allocated = append(allocated, pdr)
+	}
+	last := allocated[len(allocated)-1]
+	allocated = allocated[:len(allocated)-1]
+	require.NoError(t, upf.RemoveFAR(last.FAR))
+	require.NoError(t, upf.RemovePDR(last))
+
+	err := sm.ApplyPccRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{"PccRuleId-3": {
+			PccRuleId: "PccRuleId-3", Precedence: 101, RefQosData: []string{"QosId-3"},
+			FlowInfos: []models.Pcf_SMPolCtrl_FlowInformation{{
+				FlowDescription: "permit out 17 from 192.0.2.203/32 9999 to assigned",
+			}},
+		}},
+		QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{"QosId-3": {
+			QosId: "QosId-3", Var5qi: 7, Arp: &models.Arp{PriorityLevel: 8},
+		}},
+	})
+
+	var ruleErr *smf_context.PccRuleError
+	require.ErrorAs(t, err, &ruleErr)
+	require.Equal(t, models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL, ruleErr.RuleReports[0].FailureCode)
+	require.Equal(t, before, pfcpPDRs(), "no PDR of the failed rule is provided to the UPF")
+	pdr, err := upf.AddPDR()
+	require.NoError(t, err, "the PDR of the uplink tunnel is released")
+	allocated = append(allocated, pdr)
+}

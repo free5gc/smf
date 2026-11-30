@@ -139,20 +139,26 @@ func (u *pccRuleUndo) createdDataPath(dp *DataPath) {
 		return
 	}
 	u.undos = append(u.undos, func() {
-		for node := dp.FirstDPNode; node != nil; node = node.Next() {
-			for _, tunnel := range []*GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
-				if tunnel == nil {
-					continue
-				}
-				c.PDRReleaseURRs(node.UPF.UUID(), tunnel.PDR)
-				for _, pdr := range tunnel.AdditionalPDRs {
-					c.PDRReleaseURRs(node.UPF.UUID(), pdr)
-				}
-			}
-		}
-		dp.DeactivateTunnelAndPDR(c)
+		c.releaseDataPath(dp)
 		c.Tunnel.RemoveDataPath(dp.PathID)
 	})
+}
+
+// releaseDataPath releases the rules of a data path, possibly partly activated, that was never
+// provided to the UPF: its PDRs are no longer to be created with the next PFCP modification.
+func (c *SMContext) releaseDataPath(dp *DataPath) {
+	for node := dp.FirstDPNode; node != nil; node = node.Next() {
+		for _, tunnel := range []*GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+			if tunnel == nil {
+				continue
+			}
+			c.PDRReleaseURRs(node.UPF.UUID(), tunnel.PDR)
+			for _, pdr := range tunnel.AdditionalPDRs {
+				c.PDRReleaseURRs(node.UPF.UUID(), pdr)
+			}
+		}
+	}
+	dp.DeactivateTunnelAndPDR(c)
 }
 
 // rollback undoes the recorded changes, the last first, and restores the QoS flows.
