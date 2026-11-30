@@ -25,7 +25,7 @@ func TestNewPccRuleErrorReportsTheDecision(t *testing.T) {
 	}}
 	cause := errors.New("no QFI available")
 
-	err := c.newPccRuleError(decision, "PccRuleId-3",
+	err := c.newPccRuleError(decision, nil, "PccRuleId-3",
 		ruleFailure{code: models.Pcf_SMPolCtrl_FailureCode_MAX_NR_QO_S_FLOW, err: cause})
 
 	require.ErrorIs(t, err, cause)

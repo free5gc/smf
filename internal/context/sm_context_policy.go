@@ -84,6 +84,10 @@ func (c *SMContext) RemoveQosFlow(qfi uint8) {
 	delete(c.AdditionalQosFlows, qfi)
 }
 
+// ApplyPccRules enforces the PCC rules of decision all together: if one of them fails, none is
+// enforced and the SM context is left as it was, so that the PCC rules installed before keep their
+// previous definition (TS 29.512 clauses 4.2.3.16 and 4.2.4.15). The failure is returned as a
+// *PccRuleError.
 func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) error {
 	if decision == nil {
 		return fmt.Errorf("SmPolicyDecision is nil")
@@ -94,10 +98,21 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	finalQosDatas := make(map[string]*models.Pcf_SMPolCtrl_QosData)
 	finalChgDatas := make(map[string]*models.Pcf_SMPolCtrl_ChargingData)
 
-	// fail reports the PCC rules of decision not enforced because the PCC rule id failed.
+	// Every change made before the decision is known to be enforceable is recorded, so that it can
+	// be undone.
+	undo := newPccRuleUndo(c)
+	// PCC rules modified because the data they refer to changed, not provisioned in decision
+	var modifiedRules []string
+	// fail reports the PCC rules of decision not enforced because the PCC rule id failed, once
+	// the SM context is restored.
 	fail := func(id string, code models.Pcf_SMPolCtrl_FailureCode, err error) error {
-		return c.newPccRuleError(decision, id, ruleFailure{code: code, err: err})
+		undo.rollback()
+		return c.newPccRuleError(decision, modifiedRules, id, ruleFailure{code: code, err: err})
 	}
+
+	// ==========================================================
+	// Level 1: validation - every failure that can be found before changing anything
+	// ==========================================================
 
 	// Validate all explicit classifiers before retiring any working paths.
 	for id, rule := range decision.PccRules {
@@ -105,13 +120,6 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 			if _, _, err := directionalSDFFilters(rule.FlowInfos); err != nil {
 				return fail(id, models.Pcf_SMPolCtrl_FailureCode_INCOR_FLOW_INFO, err)
 			}
-		}
-	}
-
-	// Handle QoSData Deletion
-	for id, qos := range decision.QosDecs {
-		if qos == nil {
-			c.RemoveQFI(id)
 		}
 	}
 
@@ -133,94 +141,10 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 		return nil
 	}
 
-	// Shared logic for processing each rule in Pass 1 and Pass 2
-	processRule := func(id string, tgtPcc *PCCRule, pduChgDatas []*models.Pcf_SMPolCtrl_ChargingData) error {
-		failed := func(code models.Pcf_SMPolCtrl_FailureCode, err error) error {
-			return fail(id, code, err)
-		}
-
-		tgtTcID := tgtPcc.RefTcDataID()
-		_, tgtTcData := c.getSrcTgtTcData(decision.TraffContDecs, tgtTcID)
-		tgtChgID := tgtPcc.RefChgDataID()
-		_, tgtChgData := c.getSrcTgtChgData(decision.ChgDecs, tgtChgID)
-		tgtQosID := tgtPcc.RefQosDataID()
-		_, tgtQosData := c.getSrcTgtQosData(decision.QosDecs, tgtQosID)
-
-		if tgtQosID != "" {
-			if tgtQosData == nil {
-				return failed(models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
-					fmt.Errorf("PCC rule %s references missing QoS data %s", id, tgtQosID))
-			}
-			var qfi uint8
-			if tgtQosData.DefQosFlowIndication {
-				session := c.SelectedSessionRule()
-				if session == nil || session.DefQosQFI == 0 || session.DefQosQFI > 63 {
-					return failed(models.Pcf_SMPolCtrl_FailureCode_NO_QOS_FLOW_BOUND,
-						fmt.Errorf("PCC rule %s has no valid default QoS flow", id))
-				}
-				qfi = session.DefQosQFI
-			} else {
-				qfi = c.AssignQFI(tgtQosID)
-				if qfi == 0 {
-					return failed(models.Pcf_SMPolCtrl_FailureCode_MAX_NR_QO_S_FLOW,
-						fmt.Errorf("no QFI available for QoS data %s", tgtQosID))
-				}
-			}
-			tgtPcc.SetQFI(qfi)
-		}
-
-		var srcTcData *TrafficControlData
-		if srcPcc := c.PCCRules[id]; srcPcc != nil {
-			c.Log.Infof("Modify PCCRule[%s]", id)
-			srcTcData = c.TrafficControlDatas[srcPcc.RefTcDataID()]
-			c.PreRemoveDataPath(srcPcc.Datapath)
-		} else {
-			c.Log.Infof("Install PCCRule[%s]", id)
-		}
-
-		// the main difference between Pass 1 and Pass 2: whether pduUrrs is passed in
-		if err := c.CreatePccRuleDataPath(tgtPcc, tgtTcData, tgtQosData, tgtChgData, pduChgDatas); err != nil {
-			return failed(models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL, err)
-		}
-		if err := applyFlowInfoOrPFD(c, tgtPcc); err != nil {
-			return failed(flowInfoFailureCode(tgtPcc), err)
-		}
-		if err := checkUpPathChangeEvt(c, srcTcData, tgtTcData); err != nil {
-			c.Log.Warnf("Check UpPathChgEvent err: %v", err)
-		}
-
-		finalPccRules[id] = tgtPcc
-		if tgtTcID != "" {
-			finalTcDatas[tgtTcID] = tgtTcData
-		}
-		if tgtQosID != "" {
-			finalQosDatas[tgtQosID] = tgtQosData
-		}
-		if tgtChgID != "" {
-			finalChgDatas[tgtChgID] = tgtChgData
-		}
-		return nil
-	}
-
-	// ==========================================================
-	// Level 1：classifier - Find out which rules are new/modified/deleted
-	// ==========================================================
-
-	// 1.1 Handle Removed PccRule (PccMode == nil)
+	// 1.1 New or modified PCC rules provisioned in decision
 	for id, pccModel := range decision.PccRules {
 		if pccModel == nil {
-			c.Log.Infof("Remove PCCRule[%s]", id)
-			if srcPcc := c.PCCRules[id]; srcPcc != nil {
-				c.PreRemoveDataPath(srcPcc.Datapath)
-				srcTcData := c.TrafficControlDatas[srcPcc.RefTcDataID()]
-				if err := checkUpPathChangeEvt(c, srcTcData, nil); err != nil {
-					c.Log.Warnf("Check UpPathChgEvent err: %v", err)
-				}
-			} else {
-				c.Log.Warnf("PCCRule[%s] not exist", id)
-			}
-			delete(c.PCCRules, id)
-			continue
+			continue // removed in Level 2
 		}
 		if err := queueRule(id, NewPCCRule(pccModel)); err != nil {
 			return err
@@ -243,10 +167,12 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 		if !reflect.DeepEqual(srcTcData, tgtTcData) ||
 			!reflect.DeepEqual(srcQosData, tgtQosData) ||
 			!reflect.DeepEqual(srcChgData, tgtChgData) {
-			if err := queueRule(id, pcc); err != nil {
+			// rule is changed, so it needs to be re-created with new data, from a copy so that the
+			// installed rule is left unchanged until the decision is enforced
+			modifiedRules = append(modifiedRules, id)
+			if err := queueRule(id, NewPCCRule(pcc.Pcf_SMPolCtrl_PccRule)); err != nil {
 				return err
 			}
-			// rule is changed, so it needs to be re-created with new data
 		} else {
 			// rule is not changed, keep using the old one
 			finalPccRules[id] = pcc
@@ -262,9 +188,79 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 		}
 	}
 
+	// 1.3 The QoS flow, the QFI and the flow information or PFD of each rule to process
+	for _, rules := range []map[string]*PCCRule{pduRulesToProcess, flowRulesToProcess} {
+		for id, pcc := range rules {
+			if code, err := c.preparePccRule(decision, pcc, undo); err != nil {
+				return fail(id, code, err)
+			}
+		}
+	}
+
 	// ==========================================================
 	// Level 2：sequential execution of Two-Pass injection
 	// ==========================================================
+
+	// 2.1 Handle Removed PccRule (PccMode == nil)
+	var upPathChanges [][2]*TrafficControlData
+	for id, pccModel := range decision.PccRules {
+		if pccModel != nil {
+			continue
+		}
+		c.Log.Infof("Remove PCCRule[%s]", id)
+		if srcPcc := c.PCCRules[id]; srcPcc != nil {
+			undo.retireDataPath(srcPcc.Datapath)
+			upPathChanges = append(upPathChanges,
+				[2]*TrafficControlData{c.TrafficControlDatas[srcPcc.RefTcDataID()], nil})
+		} else {
+			c.Log.Warnf("PCCRule[%s] not exist", id)
+		}
+	}
+
+	// Shared logic for processing each rule in Pass 1 and Pass 2
+	processRule := func(id string, tgtPcc *PCCRule, pduChgDatas []*models.Pcf_SMPolCtrl_ChargingData) error {
+		failed := func(code models.Pcf_SMPolCtrl_FailureCode, err error) error {
+			return fail(id, code, err)
+		}
+
+		tgtTcID := tgtPcc.RefTcDataID()
+		_, tgtTcData := c.getSrcTgtTcData(decision.TraffContDecs, tgtTcID)
+		tgtChgID := tgtPcc.RefChgDataID()
+		_, tgtChgData := c.getSrcTgtChgData(decision.ChgDecs, tgtChgID)
+		tgtQosID := tgtPcc.RefQosDataID()
+		_, tgtQosData := c.getSrcTgtQosData(decision.QosDecs, tgtQosID)
+
+		var srcTcData *TrafficControlData
+		if srcPcc := c.PCCRules[id]; srcPcc != nil {
+			c.Log.Infof("Modify PCCRule[%s]", id)
+			srcTcData = c.TrafficControlDatas[srcPcc.RefTcDataID()]
+			undo.retireDataPath(srcPcc.Datapath)
+		} else {
+			c.Log.Infof("Install PCCRule[%s]", id)
+		}
+
+		// the main difference between Pass 1 and Pass 2: whether pduUrrs is passed in
+		if err := c.CreatePccRuleDataPath(tgtPcc, tgtTcData, tgtQosData, tgtChgData, pduChgDatas); err != nil {
+			return failed(models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL, err)
+		}
+		undo.createdDataPath(tgtPcc.Datapath)
+		if err := applyFlowInfoOrPFD(c, tgtPcc); err != nil {
+			return failed(flowInfoFailureCode(tgtPcc), err)
+		}
+		upPathChanges = append(upPathChanges, [2]*TrafficControlData{srcTcData, tgtTcData})
+
+		finalPccRules[id] = tgtPcc
+		if tgtTcID != "" {
+			finalTcDatas[tgtTcID] = tgtTcData
+		}
+		if tgtQosID != "" {
+			finalQosDatas[tgtQosID] = tgtQosData
+		}
+		if tgtChgID != "" {
+			finalChgDatas[tgtChgID] = tgtChgData
+		}
+		return nil
+	}
 
 	// Pass 1: Pdu Session level charging rules (pduLevelUrrs = nil)
 	for id, pcc := range pduRulesToProcess {
@@ -293,6 +289,20 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 		}
 	}
 
+	// ==========================================================
+	// Level 3: the decision is enforced
+	// ==========================================================
+	for _, change := range upPathChanges {
+		if err := checkUpPathChangeEvt(c, change[0], change[1]); err != nil {
+			c.Log.Warnf("Check UpPathChgEvent err: %v", err)
+		}
+	}
+	// Handle QoSData Deletion
+	for id, qos := range decision.QosDecs {
+		if qos == nil {
+			c.RemoveQFI(id)
+		}
+	}
 	for qosID := range c.qosDataToQFI {
 		if finalQosDatas[qosID] == nil {
 			c.RemoveQFI(qosID)
@@ -565,9 +575,7 @@ func (c *SMContext) PostRemoveDataPath() {
 }
 
 func applyFlowInfoOrPFD(c *SMContext, pcc *PCCRule) error {
-	appID := pcc.AppId
-
-	if len(pcc.FlowInfos) == 0 && appID == "" {
+	if len(pcc.FlowInfos) == 0 && pcc.AppId == "" {
 		return fmt.Errorf("no FlowInfo and AppID")
 	}
 
@@ -578,6 +586,15 @@ func applyFlowInfoOrPFD(c *SMContext, pcc *PCCRule) error {
 	logger.CfgLog.Tracef("applyFlowInfoOrPFD %+v", pcc.FlowDescription())
 
 	// Find PFD with AppID if no flow description presents
+	flowDescription, err := pfdFlowDescription(pcc.AppId)
+	if err != nil {
+		return err
+	}
+	return pcc.UpdateDataPathFlowDescription(flowDescription)
+}
+
+// pfdFlowDescription returns the flow description of the PFD of the application appID.
+func pfdFlowDescription(appID string) (string, error) {
 	// TODO: Get PFD from NEF (not from config)
 	var matchedPFD *factory.PfdDataForApp
 	for _, pfdDataForApp := range factory.UERoutingConfig.PfdDatas {
@@ -592,13 +609,9 @@ func applyFlowInfoOrPFD(c *SMContext, pcc *PCCRule) error {
 	if matchedPFD == nil ||
 		len(matchedPFD.Pfds) == 0 ||
 		len(matchedPFD.Pfds[0].FlowDescriptions) == 0 {
-		return fmt.Errorf("no PFD matched for AppID [%s]", appID)
+		return "", fmt.Errorf("no PFD matched for AppID [%s]", appID)
 	}
-	if err := pcc.UpdateDataPathFlowDescription(
-		matchedPFD.Pfds[0].FlowDescriptions[0]); err != nil {
-		return err
-	}
-	return nil
+	return matchedPFD.Pfds[0].FlowDescriptions[0], nil
 }
 
 func checkUpPathChangeEvt(c *SMContext,
