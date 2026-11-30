@@ -260,7 +260,7 @@ type ChargingInfo struct {
 	RatingGroup            int32
 	UpfId                  string
 	// QuotaResultCode keeps a per-rating-group CHF failure (RATING_FAILED,
-	// USER_UNKNOWN) until a later grant succeeds; no credit is requested for
+	// END_USER_SERVICE_DENIED) until a later grant succeeds; no credit is requested for
 	// such a group outside regular usage reporting.
 	QuotaResultCode models.Chf_ConvCharging_ResultCode
 }

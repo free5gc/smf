@@ -948,13 +948,15 @@ func TestChargingUnconfirmedQuotaDeliveryKeepsCharging(t *testing.T) {
 		retryChargingNow(p)
 	}
 	// X2: the original delivery is abandoned and credit is requested again,
-	// under a new sequence and without any used units.
+	// under a new sequence and with zero used units.
 	require.Equal(t, int32(2), updates.Load())
 	fresh := <-requests
 	require.Equal(t, int32(2), fresh.InvocationSequenceNumber)
 	require.False(t, fresh.RetransmissionIndicator)
 	require.Len(t, fresh.MultipleUnitUsage, 1)
-	require.Empty(t, fresh.MultipleUnitUsage[0].UsedUnitContainer, "a fresh credit request must not charge usage")
+	require.Len(t, fresh.MultipleUnitUsage[0].UsedUnitContainer, 1)
+	require.Zero(t, fresh.MultipleUnitUsage[0].UsedUnitContainer[0].TotalVolume,
+		"a fresh credit request must not charge usage")
 	require.NotNil(t, fresh.MultipleUnitUsage[0].RequestedUnit)
 	require.Equal(t, int32(2), pfcpCalls.Load(), "the fresh grant is delivered to the UPF")
 	_, pending := p.chargingWork.Load(sm.Ref)
@@ -998,7 +1000,14 @@ func TestChargingAbandonedUpdateRequestsFreshQuotaOnce(t *testing.T) {
 	original, fresh := <-requests, <-requests
 	require.NotEmpty(t, original.MultipleUnitUsage[0].UsedUnitContainer)
 	require.Equal(t, original.InvocationSequenceNumber+1, fresh.InvocationSequenceNumber)
-	require.Empty(t, fresh.MultipleUnitUsage[0].UsedUnitContainer)
+	// M1: a zero-volume online container keeps the group under CHF credit
+	// control without reporting usage again.
+	require.Len(t, fresh.MultipleUnitUsage[0].UsedUnitContainer, 1)
+	container := fresh.MultipleUnitUsage[0].UsedUnitContainer[0]
+	require.Equal(t, models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING, container.QuotaManagementIndicator)
+	require.Zero(t, container.TotalVolume)
+	require.Zero(t, container.UplinkVolume)
+	require.Zero(t, container.DownlinkVolume)
 	require.Equal(t, upfs[0].UUID(), fresh.MultipleUnitUsage[0].UPFID)
 	require.NotNil(t, fresh.MultipleUnitUsage[0].RequestedUnit)
 	_, pending := p.chargingWork.Load(sm.Ref)
@@ -1425,5 +1434,22 @@ func TestChargingRetryDelayIsCappedForCHFRequests(t *testing.T) {
 			break
 		}
 		require.LessOrEqual(t, time.Until(work.retryAt), chargingRetryMaxDelay)
+	}
+}
+
+// M2: END_USER_SERVICE_DENIED (missing account) is handled like RATING_FAILED;
+// USER_UNKNOWN shall not be used by the CHF (TS 32.291 6.1.6.3.14).
+func TestChargingQuotaRejectedResultCodes(t *testing.T) {
+	for _, code := range []models.Chf_ConvCharging_ResultCode{
+		models.Chf_ConvCharging_ResultCode_RATING_FAILED,
+		models.Chf_ConvCharging_ResultCode_END_USER_SERVICE_DENIED,
+	} {
+		_, sm, upfs := quotaChargingSession(t, 1)
+		urrs := []*smf_context.URR{sm.UrrTable[upfs[0].UUID()][1].Rule}
+		ui := models.Chf_ConvCharging_MultipleUnitInformation{
+			UPFID: upfs[0].UUID(), RatingGroup: sm.ChargingInfo[1].RatingGroup, ResultCode: code,
+		}
+		require.True(t, chargingQuotaRejected(sm, ui, urrs), code)
+		require.Equal(t, code, sm.ChargingInfo[1].QuotaResultCode)
 	}
 }

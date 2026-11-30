@@ -150,8 +150,10 @@ func (p *Processor) chargingWorkPending(work *chargingWork) bool {
 
 // requestFreshQuota requires SMLock. After an Update that asked for credit was
 // abandoned, the UPF may sit at zero quota and will not report again. Ask once,
-// under a new invocation sequence, for credit only: no used units are carried,
-// so nothing can be charged twice.
+// under a new invocation sequence, for credit only. The entry carries an online
+// used-unit container with zero volume: it marks the rating group as under
+// online credit control (TS 32.291 quotaManagementIndicator) so the CHF
+// reserves quota, while reporting no usage, so nothing is charged twice.
 func (p *Processor) requestFreshQuota(sm *smf_context.SMContext, owners []chargingOwner) {
 	if len(owners) == 0 || sm.ChargingReleaseRequested() || sm.ChargingDataRef == "" {
 		return
@@ -163,6 +165,9 @@ func (p *Processor) requestFreshQuota(sm *smf_context.SMContext, owners []chargi
 		}
 		usage = append(usage, models.Chf_ConvCharging_MultipleUnitUsage{
 			RatingGroup: owner.rg, UPFID: owner.upf,
+			UsedUnitContainer: []models.Chf_ConvCharging_UsedUnitContainer{{
+				QuotaManagementIndicator: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING,
+			}},
 			RequestedUnit: &models.Chf_ConvCharging_RequestedUnit{
 				TotalVolume: sm.RequestedUnit, DownlinkVolume: sm.RequestedUnit, UplinkVolume: sm.RequestedUnit,
 			},
@@ -184,7 +189,7 @@ func (p *Processor) requestFreshQuota(sm *smf_context.SMContext, owners []chargi
 }
 
 // chargingOwnerOnline reports whether an online rating group still has a live
-// URR and was not rejected by the CHF (RATING_FAILED, USER_UNKNOWN).
+// URR and was not rejected by the CHF (RATING_FAILED, END_USER_SERVICE_DENIED).
 func chargingOwnerOnline(sm *smf_context.SMContext, owner chargingOwner) bool {
 	for _, rule := range getUrrsByRg(sm, owner.upf, owner.rg) {
 		if info := sm.ChargingInfo[rule.URRID]; info != nil && info.QuotaResultCode == "" &&

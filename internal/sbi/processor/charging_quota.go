@@ -66,14 +66,15 @@ func (p *Processor) updateGrantedQuota(
 }
 
 // chargingQuotaRejected handles a rating group the CHF could not rate
-// (TS 32.291 6.1.6.3.x resultCode, e.g. RATING_FAILED or USER_UNKNOWN). Such an
+// (TS 32.291 6.1.6.3.14 resultCode RATING_FAILED or END_USER_SERVICE_DENIED). Such an
 // entry carries no grant: keep the URRs as they are, record the result so no
 // fresh credit is requested for it, and let the other groups proceed.
 func chargingQuotaRejected(
 	sm *smf_context.SMContext, ui models.Chf_ConvCharging_MultipleUnitInformation, urrs []*smf_context.URR,
 ) bool {
 	switch ui.ResultCode {
-	case models.Chf_ConvCharging_ResultCode_RATING_FAILED, models.Chf_ConvCharging_ResultCode_USER_UNKNOWN:
+	case models.Chf_ConvCharging_ResultCode_RATING_FAILED,
+		models.Chf_ConvCharging_ResultCode_END_USER_SERVICE_DENIED:
 	default:
 		if ui.GrantedUnit != nil {
 			for _, urr := range urrs {
