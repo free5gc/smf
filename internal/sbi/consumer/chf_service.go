@@ -57,9 +57,19 @@ func (s *nchfService) buildConvergedChargingRequest(smContext *smf_context.SMCon
 	smfContext := s.consumer.Context()
 	date := time.Now()
 
-	for _, unitUsage := range multipleUnitUsage {
-		for _, usedUnit := range unitUsage.UsedUnitContainer {
-			triggers = append(triggers, usedUnit.Triggers...)
+	// Number a copy: the caller's usage may be sent again in a later invocation.
+	multipleUnitUsage = append([]models.Chf_ConvCharging_MultipleUnitUsage(nil), multipleUnitUsage...)
+	for i := range multipleUnitUsage {
+		containers := append([]models.Chf_ConvCharging_UsedUnitContainer(nil),
+			multipleUnitUsage[i].UsedUnitContainer...)
+		multipleUnitUsage[i].UsedUnitContainer = containers
+		for j := range containers {
+			// TS 32.291: localSequenceNumber is mandatory and starts from 1. A
+			// request is built once and frozen, so retransmissions keep it.
+			if containers[j].LocalSequenceNumber == 0 {
+				containers[j].LocalSequenceNumber = smContext.NextUsedUnitSequenceNumber()
+			}
+			triggers = append(triggers, containers[j].Triggers...)
 		}
 	}
 

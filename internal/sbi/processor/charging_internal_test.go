@@ -1008,6 +1008,9 @@ func TestChargingAbandonedUpdateRequestsFreshQuotaOnce(t *testing.T) {
 	require.Zero(t, container.TotalVolume)
 	require.Zero(t, container.UplinkVolume)
 	require.Zero(t, container.DownlinkVolume)
+	// F3: localSequenceNumber is mandatory and continues the session's numbering.
+	require.Greater(t, container.LocalSequenceNumber,
+		original.MultipleUnitUsage[0].UsedUnitContainer[0].LocalSequenceNumber)
 	require.Equal(t, upfs[0].UUID(), fresh.MultipleUnitUsage[0].UPFID)
 	require.NotNil(t, fresh.MultipleUnitUsage[0].RequestedUnit)
 	_, pending := p.chargingWork.Load(sm.Ref)

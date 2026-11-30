@@ -67,6 +67,16 @@ func (smContext *SMContext) NextChargingSequenceNumber() int32 {
 	return smContext.chargingInvocationSequenceNumber
 }
 
+// NextUsedUnitSequenceNumber returns the localSequenceNumber of the next
+// UsedUnitContainer. TS 32.291 makes it mandatory: it starts from 1 and is
+// increased by 1 for each Used Unit generation in the charging session.
+func (smContext *SMContext) NextUsedUnitSequenceNumber() int32 {
+	smContext.chargingMu.Lock()
+	defer smContext.chargingMu.Unlock()
+	smContext.chargingUsedUnitSequenceNumber++
+	return smContext.chargingUsedUnitSequenceNumber
+}
+
 // RequestChargingRelease blocks new updates while the existing invocation drains.
 // It does not change that invocation or consume the final-release send guard.
 func (smContext *SMContext) RequestChargingRelease() {

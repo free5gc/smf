@@ -222,6 +222,8 @@ type SMContext struct {
 	chargingUpdateLastErr            error
 	chargingUpdateRequest            *pendingChargingRequest
 	chargingInvocationSequenceNumber int32
+	// chargingUsedUnitSequenceNumber is the last UsedUnitContainer localSequenceNumber.
+	chargingUsedUnitSequenceNumber int32
 	// key = urrid
 	// All urr can map to a rating group
 	// However, a rating group may map to more than one urr
