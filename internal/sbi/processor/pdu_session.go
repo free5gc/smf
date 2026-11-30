@@ -530,9 +530,10 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			response.JsonData.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
 			smContext.StopT3592()
 
-			// If CN tunnel resource is released, should
+			// If CN tunnel resource is released, should. The retry worker
+			// settles charging and removes the context; the AMF is not held.
 			if smContext.Tunnel.ANInformation.IPAddress == nil {
-				p.RemoveSMContextFromAllNF(smContext, true)
+				p.queueSMContextRelease(smContext, true)
 			}
 		case *message.PDUSessModReq:
 			if rsp, errHandleReq := p.
@@ -988,7 +989,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			response.JsonData.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
 			// If NAS layer is inActive, the context should be remove
 			if smContext.CheckState(smf_context.InActive) {
-				p.RemoveSMContextFromAllNF(smContext, true)
+				p.queueSMContextRelease(smContext, true)
 			}
 		} else if smContext.CheckState(smf_context.InActive) { // normal case
 			// Wait till the state becomes Active again
@@ -996,8 +997,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 			// If N1 PDU Session Release Complete is received, smContext state is InActive.
 			// Remove SMContext when receiving N2 PDU Resource Release Response.
-			// Use go routine to send Notification to prevent blocking the handling process
-			p.RemoveSMContextFromAllNF(smContext, true)
+			// The retry worker settles charging and removes the context.
+			p.queueSMContextRelease(smContext, true)
 		}
 	case models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ:
 		smContext.Log.Traceln("Handle Path Switch Request")
@@ -1309,8 +1310,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		case smf_context.SessionReleaseSuccess:
 			// N4 release succeeded. Return N1/N2 to AMF without waiting for CHF;
-			// recovery settles charging while UE/AMF finish their release handshake.
-			p.rememberChargingRelease(smContext)
+			// recovery settles charging and releases the PCF policy and UDM
+			// subscription while UE/AMF finish their release handshake. Only
+			// removal of the SM context waits for N1 Release Complete and N2
+			// Release Response (or T3592 expiry).
+			p.queueNFCleanup(smContext)
 
 			smContext.Log.Traceln("In case SessionReleaseSuccess")
 			smContext.SetState(smf_context.InActivePending)

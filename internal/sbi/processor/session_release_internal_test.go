@@ -661,8 +661,11 @@ func TestChargingReleaseDoesNotBlockAMFResponse(t *testing.T) {
 			require.Zero(t, deletes.Load())
 			retryChargingNow(p)
 			if ueRelease {
+				// N4 is gone, so PCF/UDM cleanup follows settlement right away;
+				// only removal of the SM context waits for UE and N2 completion.
 				require.Same(t, sm, smf_context.GetSMContextByRef(sm.Ref), "wait for UE and N2 completion")
-				require.Zero(t, deletes.Load())
+				require.Equal(t, int32(1), deletes.Load())
+				require.Empty(t, sm.SMPolicyID)
 				acknowledgeN2 := func() {
 					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 					p.HandlePDUSessionSMContextUpdate(ctx, models.UpdateSmContextRequestBody{
@@ -673,7 +676,9 @@ func TestChargingReleaseDoesNotBlockAMFResponse(t *testing.T) {
 				}
 				if path == chargingUEN2First {
 					acknowledgeN2()
-					require.Zero(t, deletes.Load(), "N2 acknowledgement must wait for UE completion")
+					retryChargingNow(p)
+					require.Same(t, sm, smf_context.GetSMContextByRef(sm.Ref),
+						"N2 acknowledgement must wait for UE completion")
 				}
 				complete, err := nas_message.Marshal(&nas_message.PDUSessRelComplete{
 					PDUSessId: 1, PTI: 1,
@@ -684,9 +689,13 @@ func TestChargingReleaseDoesNotBlockAMFResponse(t *testing.T) {
 					JsonData: &models.Smf_PDUSess_SmContextUpdateData{}, BinaryDataN1SmMessage: related("GSM_NAS", complete),
 				}, sm.Ref)
 				if path == chargingUERelease {
-					require.Zero(t, deletes.Load(), "UE completion must still wait for N2 release acknowledgement")
+					retryChargingNow(p)
+					require.Same(t, sm, smf_context.GetSMContextByRef(sm.Ref),
+						"UE completion must still wait for N2 release acknowledgement")
 					acknowledgeN2()
 				}
+				// The AMF request paths only queue removal; the worker performs it.
+				retryChargingNow(p)
 			}
 			require.Eventually(t, func() bool { return smf_context.GetSMContextByRef(sm.Ref) == nil },
 				time.Second, time.Millisecond)
@@ -804,6 +813,53 @@ func TestChargingRetriesRunSessionsConcurrently(t *testing.T) {
 		t.Fatal("retry pass did not finish")
 	}
 	state, err := slow.ChargingUpdateResult()
+	require.Equal(t, smf_context.ChargingUpdateIdle, state)
+	require.NoError(t, err)
+}
+
+// Y3: a retry pass does not wait for a slow session, and a session whose
+// worker is still running is not started again by the next pass.
+func TestChargingRetryPassDoesNotWaitForSlowSession(t *testing.T) {
+	p, sm := chargingReleaseOrderSession(t)
+	blocked, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	t.Cleanup(release)
+	var calls atomic.Int32
+	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var request models.Chf_ConvCharging_ChargingDataRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		if calls.Add(1) == 1 {
+			chargingReleaseOrderFailure(t, w)
+			return
+		}
+		close(blocked)
+		<-unblock
+		chargingSuccess(t, w, &request)
+	})
+	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+	p.ReportUsageAndUpdateQuota(sm)
+
+	var wg sync.WaitGroup
+	returned := make(chan struct{})
+	go func() {
+		p.dispatchChargingRetries(context.Background(), time.Now().Add(time.Hour), &wg)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("dispatch waited for the session worker")
+	}
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("retry did not start")
+	}
+	p.dispatchChargingRetries(context.Background(), time.Now().Add(time.Hour), &wg)
+	require.Equal(t, int32(2), calls.Load(), "an in-flight session must not be dispatched twice")
+	release()
+	wg.Wait()
+	state, err := sm.ChargingUpdateResult()
 	require.Equal(t, smf_context.ChargingUpdateIdle, state)
 	require.NoError(t, err)
 }

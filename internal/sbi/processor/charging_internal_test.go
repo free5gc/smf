@@ -363,17 +363,25 @@ func TestChargingTriggerOnlyRecoveryPreservesULCLEstablishment(t *testing.T) {
 	rule.VolumeQuota = 42
 	sm.PFCPContext[upfs[0].NodeID.IP.String()].RemoteSEID = 0
 	var calls atomic.Int32
+	flushed := make(chan models.Chf_ConvCharging_ChargingDataRequest, 1)
 	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) == 1 {
+		call := calls.Add(1)
+		if call == 1 {
 			chargingReleaseOrderFailure(t, w)
 			return
 		}
 		var request models.Chf_ConvCharging_ChargingDataRequest
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-		require.Nil(t, request.MultipleUnitUsage[0].RequestedUnit)
-		chargingSuccess(t, w, &request, models.Chf_ConvCharging_MultipleUnitInformation{
-			RatingGroup: 10, UPFID: upfs[0].UUID(), GrantedUnit: &models.Chf_ConvCharging_GrantedUnit{},
-		})
+		if call == 2 {
+			// The trigger-only retry carries no credit request.
+			require.Nil(t, request.MultipleUnitUsage[0].RequestedUnit)
+			chargingSuccess(t, w, &request, models.Chf_ConvCharging_MultipleUnitInformation{
+				RatingGroup: 10, UPFID: upfs[0].UUID(), GrantedUnit: &models.Chf_ConvCharging_GrantedUnit{},
+			})
+			return
+		}
+		flushed <- request
+		chargingSuccess(t, w, &request)
 	})
 	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
 	p.UpdateChargingSession(sm, []*smf_context.URR{rule}, models.Chf_ConvCharging_Trigger{
@@ -381,13 +389,12 @@ func TestChargingTriggerOnlyRecoveryPreservesULCLEstablishment(t *testing.T) {
 		TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
 	})
 	retryChargingNow(p)
-	require.Equal(t, int32(2), calls.Load())
-	require.Equal(t, uint64(42), rule.VolumeQuota)
-	require.Len(t, sm.UrrReports, 1)
-	require.Equal(t, uint64(40), sm.UrrReports[0].TotalVolume)
-	state, err := sm.ChargingUpdateResult()
-	require.Equal(t, smf_context.ChargingUpdateIdle, state)
-	require.NoError(t, err)
+	require.Equal(t, uint64(42), rule.VolumeQuota, "a trigger-only retry never changes quota")
+	// Usage held back while the trigger-only Update waited is sent once it finishes.
+	require.Equal(t, int32(3), calls.Load())
+	request := <-flushed
+	require.Equal(t, uint64(40), request.MultipleUnitUsage[0].UsedUnitContainer[0].TotalVolume)
+	require.Empty(t, sm.UrrReports)
 }
 
 // Usage reporting and retired rules.
@@ -903,10 +910,12 @@ func TestChargingRetryBudgetAllowsCleanup(t *testing.T) {
 }
 
 // A CHF-acknowledged Update whose UPF delivery stays unconfirmed must not stop
-// charging: once retries are exhausted accounting resumes and Release is sent.
+// charging: once retries are exhausted a fresh credit-only request is sent,
+// later usage is accounted and the final Release is sent.
 func TestChargingUnconfirmedQuotaDeliveryKeepsCharging(t *testing.T) {
 	p, sm, upfs := quotaChargingSession(t, 1)
 	var updates, releases atomic.Int32
+	requests := make(chan models.Chf_ConvCharging_ChargingDataRequest, 4)
 	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/release") {
 			releases.Add(1)
@@ -916,44 +925,132 @@ func TestChargingUnconfirmedQuotaDeliveryKeepsCharging(t *testing.T) {
 		updates.Add(1)
 		var request models.Chf_ConvCharging_ChargingDataRequest
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		requests <- request
 		chargingSuccess(t, w, &request, quotaInfo(upfs[0].UUID()))
 	})
 	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
-	p.SetActivePFCPClient(&chargingPFCPClient{modify: func(*message.SessionModificationRequest, *net.UDPAddr, uint64) (
-		*message.SessionModificationResponse, error,
-	) {
-		return nil, errors.New("acknowledgement lost")
+	var pfcpCalls atomic.Int32
+	accept := atomic.Bool{}
+	p.SetActivePFCPClient(&chargingPFCPClient{modify: func(request *message.SessionModificationRequest,
+		_ *net.UDPAddr, local uint64,
+	) (*message.SessionModificationResponse, error) {
+		pfcpCalls.Add(1)
+		if !accept.Load() {
+			return nil, errors.New("acknowledgement lost")
+		}
+		return message.NewSessionModificationResponse(
+			0, 0, local, request.Sequence(), 0, ie.NewCause(ie.CauseRequestAccepted)), nil
 	}})
 	p.ReportUsageAndUpdateQuota(sm)
+	<-requests
+	accept.Store(true)
 	for range chargingMaxRetries {
 		retryChargingNow(p)
 	}
+	// X2: the original delivery is abandoned and credit is requested again,
+	// under a new sequence and without any used units.
+	require.Equal(t, int32(2), updates.Load())
+	fresh := <-requests
+	require.Equal(t, int32(2), fresh.InvocationSequenceNumber)
+	require.False(t, fresh.RetransmissionIndicator)
+	require.Len(t, fresh.MultipleUnitUsage, 1)
+	require.Empty(t, fresh.MultipleUnitUsage[0].UsedUnitContainer, "a fresh credit request must not charge usage")
+	require.NotNil(t, fresh.MultipleUnitUsage[0].RequestedUnit)
+	require.Equal(t, int32(2), pfcpCalls.Load(), "the fresh grant is delivered to the UPF")
 	_, pending := p.chargingWork.Load(sm.Ref)
 	require.False(t, pending)
 	state, lastErr := sm.ChargingUpdateResult()
 	require.Equal(t, smf_context.ChargingUpdateIdle, state)
-	require.Error(t, lastErr)
+	require.NoError(t, lastErr)
 	releaseState, releaseErr := sm.ChargingReleaseResult()
 	require.Equal(t, smf_context.ChargingReleaseNotStarted, releaseState)
 	require.NoError(t, releaseErr)
-	require.Equal(t, int32(1), updates.Load(), "the acknowledged CHF result is not resent")
 
-	p.SetActivePFCPClient(&chargingPFCPClient{modify: func(request *message.SessionModificationRequest,
-		_ *net.UDPAddr, local uint64,
-	) (*message.SessionModificationResponse, error) {
-		return message.NewSessionModificationResponse(
-			0, 0, local, request.Sequence(), 0, ie.NewCause(ie.CauseRequestAccepted)), nil
-	}})
 	sm.UrrReports = []smf_context.UsageReport{{
 		UrrId: 1, UpfId: upfs[0].UUID(), TotalVolume: 10,
 		ReportTpye: models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED,
 	}}
 	p.ReportUsageAndUpdateQuota(sm)
-	require.Equal(t, int32(2), updates.Load(), "later usage is accounted")
+	require.Equal(t, int32(3), updates.Load(), "later usage is accounted")
 	require.Empty(t, sm.UrrReports)
 	sm.PFCPReleaseDone = true
 	require.NoError(t, p.ReleaseChargingSession(sm))
 	require.Equal(t, int32(1), releases.Load())
+}
+
+// X2: an Update CHF never confirmed is followed by one credit-only request; a
+// failing credit request is not repeated.
+func TestChargingAbandonedUpdateRequestsFreshQuotaOnce(t *testing.T) {
+	p, sm, upfs := quotaChargingSession(t, 1)
+	requests := make(chan models.Chf_ConvCharging_ChargingDataRequest, 4)
+	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var request models.Chf_ConvCharging_ChargingDataRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		requests <- request
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusBadRequest)
+		require.NoError(t, json.NewEncoder(w).Encode(models.ProblemDetails{Status: 400, Cause: "CHARGING_FAILED"}))
+	})
+	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+	p.ReportUsageAndUpdateQuota(sm)
+	retryChargingNow(p)
+	require.Len(t, requests, 2)
+	original, fresh := <-requests, <-requests
+	require.NotEmpty(t, original.MultipleUnitUsage[0].UsedUnitContainer)
+	require.Equal(t, original.InvocationSequenceNumber+1, fresh.InvocationSequenceNumber)
+	require.Empty(t, fresh.MultipleUnitUsage[0].UsedUnitContainer)
+	require.Equal(t, upfs[0].UUID(), fresh.MultipleUnitUsage[0].UPFID)
+	require.NotNil(t, fresh.MultipleUnitUsage[0].RequestedUnit)
+	_, pending := p.chargingWork.Load(sm.Ref)
+	require.False(t, pending)
+}
+
+// X3: a rating group the CHF could not rate gets no grant and no repeated
+// credit request; the other groups are granted and the session continues.
+func TestChargingPerRatingGroupFailureKeepsOtherGroups(t *testing.T) {
+	p, sm, upfs := quotaChargingSession(t, 2)
+	// Two rating groups on two UPFs.
+	sm.ChargingInfo[2].RatingGroup = 20
+	var updates atomic.Int32
+	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		updates.Add(1)
+		var request models.Chf_ConvCharging_ChargingDataRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		failed := models.Chf_ConvCharging_MultipleUnitInformation{
+			UPFID: upfs[1].UUID(), RatingGroup: 20,
+			ResultCode: models.Chf_ConvCharging_ResultCode_RATING_FAILED,
+		}
+		chargingSuccess(t, w, &request, quotaInfo(upfs[0].UUID()), failed)
+	})
+	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+	delivered := make(map[string]int)
+	p.SetActivePFCPClient(&chargingPFCPClient{modify: func(request *message.SessionModificationRequest,
+		addr *net.UDPAddr, local uint64,
+	) (*message.SessionModificationResponse, error) {
+		delivered[addr.IP.String()]++
+		return message.NewSessionModificationResponse(
+			0, 0, local, request.Sequence(), 0, ie.NewCause(ie.CauseRequestAccepted)), nil
+	}})
+	failedRule := sm.UrrTable[upfs[1].UUID()][2].Rule
+	failedRule.VolumeQuota = 7
+	p.ReportUsageAndUpdateQuota(sm)
+	require.Equal(t, int32(1), updates.Load())
+	require.Equal(t, 1, delivered[upfs[0].NodeID.IP.String()], "the rated group is granted")
+	require.Zero(t, delivered[upfs[1].NodeID.IP.String()], "no grant is sent for the failed group")
+	require.Equal(t, uint64(7), failedRule.VolumeQuota)
+	require.Equal(t, models.Chf_ConvCharging_ResultCode_RATING_FAILED, sm.ChargingInfo[2].QuotaResultCode)
+	state, lastErr := sm.ChargingUpdateResult()
+	require.Equal(t, smf_context.ChargingUpdateIdle, state)
+	require.NoError(t, lastErr)
+	_, pending := p.chargingWork.Load(sm.Ref)
+	require.False(t, pending)
+	require.Empty(t, sm.UrrReports)
+	// No fresh credit request is made for the failed group.
+	p.requestFreshQuota(sm, []chargingOwner{{rg: 20, upf: upfs[1].UUID()}})
+	require.Equal(t, int32(1), updates.Load())
+	// A fresh credit request still covers the rated group.
+	p.requestFreshQuota(sm, []chargingOwner{{rg: 10, upf: upfs[0].UUID()}, {rg: 20, upf: upfs[1].UUID()}})
+	require.Equal(t, int32(2), updates.Load())
 }
 
 func TestChargingRetryDropsRemovedContextBeforeBackoff(t *testing.T) {
@@ -1254,4 +1351,79 @@ func TestUsageAboveInt32RangeIsReportedUnchanged(t *testing.T) {
 	require.Equal(t, volume, used.TotalVolume)
 	require.Equal(t, volume-1, used.UplinkVolume)
 	require.Equal(t, uint64(1), used.DownlinkVolume)
+}
+
+// X1: the CHF fences an invocation with an unknown outcome for its
+// chargingRetryRetention and answers every new sequence with 503 meanwhile.
+// The SMF must keep retransmitting the same request until its retry budget
+// (larger than that retention) has passed, then continue with a new sequence.
+func TestChargingRetriesSameSequenceUntilBudget(t *testing.T) {
+	p, sm := chargingReleaseOrderSession(t)
+	p.retryBudget = 70 * time.Second
+	var updates, releases atomic.Int32
+	bodies := make(chan models.Chf_ConvCharging_ChargingDataRequest, 32)
+	release := make(chan models.Chf_ConvCharging_ChargingDataRequest, 1)
+	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var request models.Chf_ConvCharging_ChargingDataRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		if strings.HasSuffix(r.URL.Path, "/release") {
+			releases.Add(1)
+			release <- request
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		updates.Add(1)
+		bodies <- request
+		chargingReleaseOrderFailure(t, w)
+	})
+	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+	start := time.Now()
+	p.ReportUsageAndUpdateQuota(sm)
+	work := pendingChargingWork(t, p, sm)
+	require.WithinDuration(t, start.Add(70*time.Second), work.deadline, time.Second)
+	// Backoff is capped, so a retry is due every chargingRetryMaxDelay.
+	for elapsed := 10 * time.Second; elapsed < 70*time.Second; elapsed += 10 * time.Second {
+		p.retryPendingCharging(context.Background(), start.Add(elapsed))
+		_, pending := p.chargingWork.Load(sm.Ref)
+		require.True(t, pending, "gave up at %s, inside the retry budget", elapsed)
+	}
+	require.Equal(t, int32(7), updates.Load(), "more than chargingMaxRetries retransmissions inside the budget")
+	original := <-bodies
+	for range 6 {
+		requireChargingRetransmission(t, original, <-bodies)
+	}
+	require.Equal(t, smf_context.ChargingUpdateFailed, func() smf_context.ChargingUpdateState {
+		state, err := sm.ChargingUpdateResult()
+		require.Error(t, err)
+		return state
+	}())
+
+	// Past the budget the request is abandoned and the session moves on with a
+	// new sequence: the final Release is accepted.
+	p.retryPendingCharging(context.Background(), start.Add(71*time.Second))
+	_, pending := p.chargingWork.Load(sm.Ref)
+	require.False(t, pending)
+	require.Equal(t, int32(7), updates.Load())
+	require.NoError(t, p.ReleaseChargingSession(sm))
+	require.Equal(t, int32(1), releases.Load())
+	final := <-release
+	require.Greater(t, final.InvocationSequenceNumber, original.InvocationSequenceNumber)
+	require.False(t, final.RetransmissionIndicator)
+}
+
+func TestChargingRetryDelayIsCappedForCHFRequests(t *testing.T) {
+	p, sm := chargingReleaseOrderSession(t)
+	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		chargingReleaseOrderFailure(t, w)
+	})
+	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+	p.ReportUsageAndUpdateQuota(sm)
+	work := pendingChargingWork(t, p, sm)
+	for range 5 {
+		retryChargingNow(p)
+		if _, pending := p.chargingWork.Load(sm.Ref); !pending {
+			break
+		}
+		require.LessOrEqual(t, time.Until(work.retryAt), chargingRetryMaxDelay)
+	}
 }

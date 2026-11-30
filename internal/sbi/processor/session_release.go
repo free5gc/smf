@@ -33,9 +33,20 @@ func (p *Processor) RemoveSMContextFromAllNF(smContext *smf_context.SMContext, s
 func (p *Processor) queueSMContextRelease(
 	smContext *smf_context.SMContext, sendNotification bool,
 ) *chargingReleaseContinuation {
-	work := p.rememberChargingRelease(smContext)
-	work.cleanupRequested = true
+	work := p.queueNFCleanup(smContext)
+	work.removalRequested = true
 	work.sendNotification = work.sendNotification || sendNotification
+	return work
+}
+
+// queueNFCleanup requires SMLock and performs no external I/O. Call it once the
+// N4 session is deleted: the retry worker settles charging and then releases
+// the PCF policy and UDM subscription without waiting for the UE/AMF release
+// handshake. Only removal of the SM context waits for queueSMContextRelease.
+func (p *Processor) queueNFCleanup(smContext *smf_context.SMContext) *chargingReleaseContinuation {
+	work := p.rememberChargingRelease(smContext)
+	work.nfCleanupRequested = true
+	p.kickChargingRetries()
 	return work
 }
 
@@ -44,8 +55,26 @@ func (p *Processor) completeSMContextRelease(ctx context.Context, work *charging
 	if ctx.Err() != nil || work.removalScheduled {
 		return
 	}
+	if !work.nfCleanupDone && !p.releaseNFResources(ctx, work) {
+		return
+	}
+	if !work.removalRequested {
+		// UE/AMF completion will request removal later.
+		return
+	}
 	smContext.SetState(smf_context.InActive)
 
+	// Because the amfUE who called this SMF API is being locked until the API Handler returns,
+	// sending SMContext Status Notification should run asynchronously
+	// so that this function returns immediately.
+	work.removalScheduled = true
+	go p.sendSMContextStatusNotificationAndRemoveSMContext(work)
+}
+
+// releaseNFResources requires SMLock. It returns false while a PCF/UDM step
+// waits for its retry.
+func (p *Processor) releaseNFResources(ctx context.Context, work *chargingReleaseContinuation) bool {
+	smContext := work.sm
 	// Notify BSF about PCF binding release if we have a binding ID
 	if smContext.BSFBindingID != "" {
 		p.Consumer().NotifyBSFBindingRelease(smContext)
@@ -55,7 +84,7 @@ func (p *Processor) completeSMContextRelease(ctx context.Context, work *charging
 	if !work.pcfCleanupDone && smContext.SMPolicyID != "" {
 		if err := p.Consumer().SendSMPolicyAssociationTerminationContext(ctx, smContext); err != nil {
 			if work.scheduleCleanupRetry("PCF SM policy termination", err) {
-				return
+				return false
 			}
 		} else {
 			smContext.SMPolicyID = ""
@@ -73,19 +102,16 @@ func (p *Processor) completeSMContextRelease(ctx context.Context, work *charging
 		}
 		if err != nil {
 			if work.scheduleCleanupRetry("UDM SDM unsubscription", err) {
-				return
+				return false
 			}
 			// An exhausted remote cleanup still ends this session's local bookkeeping.
 			ues.ForgetPduSession(smContext.Supi)
 		}
 		smContext.SdmCounted = false
 	}
-
-	// Because the amfUE who called this SMF API is being locked until the API Handler returns,
-	// sending SMContext Status Notification should run asynchronously
-	// so that this function returns immediately.
-	work.removalScheduled = true
-	go p.sendSMContextStatusNotificationAndRemoveSMContext(work)
+	work.nfCleanupDone = true
+	work.cleanupRetries = 0
+	return true
 }
 
 func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(
@@ -126,13 +152,17 @@ func (p *Processor) SendReleaseNotification(smContext *smf_context.SMContext) {
 // SMLock guards this continuation. Settlement may finish before the UE/AMF
 // handshake allows NF cleanup, so cleanup is an explicit, separate intent.
 type chargingReleaseContinuation struct {
-	sm               *smf_context.SMContext
-	cleanupRequested bool
-	sendNotification bool
-	removalScheduled bool
-	pcfCleanupDone   bool
-	retryAt          time.Time
-	cleanupRetries   int
+	sm *smf_context.SMContext
+	// nfCleanupRequested allows PCF/UDM cleanup (N4 is gone);
+	// removalRequested also allows removing the SM context (UE/AMF are done).
+	nfCleanupRequested bool
+	nfCleanupDone      bool
+	removalRequested   bool
+	sendNotification   bool
+	removalScheduled   bool
+	pcfCleanupDone     bool
+	retryAt            time.Time
+	cleanupRetries     int
 }
 
 func (p *Processor) rememberChargingRelease(sm *smf_context.SMContext) *chargingReleaseContinuation {
@@ -173,6 +203,9 @@ func (p *Processor) retryChargingRelease(ctx context.Context, sm *smf_context.SM
 	if work.removalScheduled || now.Before(work.retryAt) {
 		return
 	}
+	if work.nfCleanupDone && !work.removalRequested {
+		return
+	}
 	// The existing invocation owns its bounded retries. Cleanup resumes
 	// after it succeeds or is explicitly abandoned and removed.
 	if _, pending := p.chargingWork.Load(sm.Ref); pending {
@@ -182,7 +215,7 @@ func (p *Processor) retryChargingRelease(ctx context.Context, sm *smf_context.SM
 		sm.Log.Warnf("Final charging settlement remains pending: %v", err)
 		return
 	}
-	if work.cleanupRequested {
+	if work.nfCleanupRequested || work.removalRequested {
 		p.completeSMContextRelease(ctx, work)
 	} else {
 		// UE/AMF completion will explicitly request removal later.

@@ -259,6 +259,10 @@ type ChargingInfo struct {
 	ChargingLevel          ChargingLevel
 	RatingGroup            int32
 	UpfId                  string
+	// QuotaResultCode keeps a per-rating-group CHF failure (RATING_FAILED,
+	// USER_UNKNOWN) until a later grant succeeds; no credit is requested for
+	// such a group outside regular usage reporting.
+	QuotaResultCode models.Chf_ConvCharging_ResultCode
 }
 
 // IsChargingRelatedUrr determines whether a URR is expected to have ChargingInfo.

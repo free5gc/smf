@@ -6,16 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/pkg/factory"
 )
 
-// Initial delivery is followed by at most three retries of the frozen request.
-const chargingMaxRetries = 3
+// A failed request is retransmitted at least chargingMaxRetries times. A CHF
+// request whose outcome is unknown is retransmitted with its original sequence
+// until the charging retry budget (factory Charging.RetryBudget) has passed,
+// because the CHF keeps such an invocation fenced for its chargingRetryRetention
+// and rejects every new sequence with 503 meanwhile. Quota delivery to the UPF
+// after a CHF acknowledgement is bounded by chargingMaxRetries only.
+const (
+	chargingMaxRetries    = 3
+	chargingRetryMaxDelay = 8 * time.Second
+)
 
 type chargingOwner struct {
 	rg  int32
@@ -37,6 +47,32 @@ type chargingWork struct {
 	retryable     bool
 	retryAt       time.Time
 	attempts      int
+	// deadline ends same-sequence retransmission; now is the clock of the
+	// latest attempt (the retry pass time for background retries).
+	deadline time.Time
+	now      time.Time
+	// quotaOnly marks a fresh credit request sent after an abandoned Update.
+	quotaOnly bool
+	// refreshQuota lists online rating groups whose credit request was lost.
+	refreshQuota []chargingOwner
+}
+
+// exhausted reports whether the frozen request must not be retransmitted again.
+func (work *chargingWork) exhausted(now time.Time) bool {
+	if work.attempts < chargingMaxRetries {
+		return false
+	}
+	if work.chfResponse != nil {
+		return true
+	}
+	return !now.Before(work.deadline)
+}
+
+func (p *Processor) chargingRetryBudget() time.Duration {
+	if p.retryBudget > 0 {
+		return p.retryBudget
+	}
+	return factory.SmfConfig.GetChargingRetryBudget()
 }
 
 func (p *Processor) CreateChargingSession(smContext *smf_context.SMContext) {
@@ -100,7 +136,63 @@ func (p *Processor) sendChargingUpdate(
 		return nil, err
 	}
 	work := p.newChargingWork(smContext, smf_context.CHARGING_UPDATE, multipleUnitUsage, reportCount)
-	return p.runChargingWork(context.Background(), work, multipleUnitUsage)
+	response, err := p.runChargingWork(context.Background(), work, multipleUnitUsage)
+	if !p.chargingWorkPending(work) {
+		p.requestFreshQuota(smContext, work.refreshQuota)
+	}
+	return response, err
+}
+
+func (p *Processor) chargingWorkPending(work *chargingWork) bool {
+	current, pending := p.chargingWork.Load(work.sm.Ref)
+	return pending && current == work
+}
+
+// requestFreshQuota requires SMLock. After an Update that asked for credit was
+// abandoned, the UPF may sit at zero quota and will not report again. Ask once,
+// under a new invocation sequence, for credit only: no used units are carried,
+// so nothing can be charged twice.
+func (p *Processor) requestFreshQuota(sm *smf_context.SMContext, owners []chargingOwner) {
+	if len(owners) == 0 || sm.ChargingReleaseRequested() || sm.ChargingDataRef == "" {
+		return
+	}
+	var usage []models.Chf_ConvCharging_MultipleUnitUsage
+	for _, owner := range owners {
+		if !chargingOwnerOnline(sm, owner) {
+			continue
+		}
+		usage = append(usage, models.Chf_ConvCharging_MultipleUnitUsage{
+			RatingGroup: owner.rg, UPFID: owner.upf,
+			RequestedUnit: &models.Chf_ConvCharging_RequestedUnit{
+				TotalVolume: sm.RequestedUnit, DownlinkVolume: sm.RequestedUnit, UplinkVolume: sm.RequestedUnit,
+			},
+		})
+	}
+	if len(usage) == 0 {
+		return
+	}
+	if err := sm.BeginChargingUpdate(); err != nil {
+		logger.ChargingLog.Warnf("Skip fresh quota request for %s: %v", sm.Ref, err)
+		return
+	}
+	logger.ChargingLog.Infof("Request fresh quota after an abandoned update: session=%s groups=%d", sm.Ref, len(usage))
+	work := p.newChargingWork(sm, smf_context.CHARGING_UPDATE, usage, 0)
+	work.quotaDelivery, work.quotaOnly = true, true
+	if _, err := p.runChargingWork(context.Background(), work, usage); err != nil {
+		logger.ChargingLog.Warnf("Fresh quota request for %s failed: %v", sm.Ref, err)
+	}
+}
+
+// chargingOwnerOnline reports whether an online rating group still has a live
+// URR and was not rejected by the CHF (RATING_FAILED, USER_UNKNOWN).
+func chargingOwnerOnline(sm *smf_context.SMContext, owner chargingOwner) bool {
+	for _, rule := range getUrrsByRg(sm, owner.upf, owner.rg) {
+		if info := sm.ChargingInfo[rule.URRID]; info != nil && info.QuotaResultCode == "" &&
+			info.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING {
+			return true
+		}
+	}
+	return false
 }
 
 // ReleaseChargingSession requires SMLock. Remember termination even when an
@@ -302,7 +394,9 @@ func (p *Processor) newChargingWork(
 	sm *smf_context.SMContext, kind smf_context.RequestType,
 	usage []models.Chf_ConvCharging_MultipleUnitUsage, reportCount int,
 ) *chargingWork {
+	now := time.Now()
 	work := &chargingWork{
+		now: now, deadline: now.Add(p.chargingRetryBudget()),
 		quotaDelivery: kind == smf_context.CHARGING_UPDATE && reportCount > 0,
 		sm:            sm, kind: kind, reports: append([]smf_context.UsageReport(nil), sm.UrrReports[:reportCount]...),
 		owners: make(map[chargingOwner][]*smf_context.URR), bindings: make(map[string]*chargingQuotaTarget),
@@ -340,18 +434,21 @@ func (p *Processor) runChargingWork(
 			p.dropChargingWork(work, fmt.Errorf("permanent charging failure: %w", err))
 			return
 		}
-		if work.attempts >= chargingMaxRetries {
-			p.dropChargingWork(work, fmt.Errorf("charging retry limit (%d) reached: %w", chargingMaxRetries, err))
+		if work.exhausted(work.now) {
+			p.dropChargingWork(work, fmt.Errorf("charging retries exhausted after %d attempts: %w", work.attempts, err))
 			return
 		}
+		delay := chargingRetryDelay(work.attempts)
 		if work.kind == smf_context.CHARGING_RELEASE {
 			sm.FinishChargingRelease(err)
+			delay = min(delay, chargingRetryMaxDelay)
 		} else if work.chfResponse != nil {
 			sm.ChargingQuotaPending(err)
 		} else {
 			sm.FinishChargingUpdate(err)
+			delay = min(delay, chargingRetryMaxDelay)
 		}
-		work.retryAt = time.Now().Add(chargingRetryDelay(work.attempts))
+		work.retryAt = time.Now().Add(delay)
 	}()
 	if work.chfResponse == nil {
 		rsp, problem, sendErr := p.Consumer().SendConvergedChargingRequestContext(ctx, sm, work.kind, usage)
@@ -435,6 +532,7 @@ func (p *Processor) dropChargingWork(work *chargingWork, reason error) {
 		stopChargingTimers(sm)
 		sm.AbandonChargingRelease(reason)
 	case work.chfResponse != nil:
+		work.refreshQuota = p.lostQuotaOwners(work)
 		logger.ChargingLog.Warnf(
 			"Charging quota delivery unconfirmed, continue accounting: supi=%s session=%s ref=%s retries=%d reason=%v",
 			sm.Supi, sm.Ref, ref, work.attempts, reason)
@@ -450,9 +548,32 @@ func (p *Processor) dropChargingWork(work *chargingWork, reason error) {
 			}
 			work.usageConsumed = true
 		}
+		work.refreshQuota = p.lostQuotaOwners(work)
 		sm.AbandonChargingUpdate(reason)
 	}
 	p.chargingWork.CompareAndDelete(sm.Ref, work)
+}
+
+// lostQuotaOwners returns the online rating groups whose credit request in an
+// abandoned Update may never have reached the UPF. A fresh credit request is
+// itself never refreshed, so a CHF outage cannot cause a request loop.
+func (p *Processor) lostQuotaOwners(work *chargingWork) []chargingOwner {
+	if work.kind != smf_context.CHARGING_UPDATE || work.quotaOnly || !work.quotaDelivery {
+		return nil
+	}
+	owners := make([]chargingOwner, 0, len(work.owners))
+	for owner := range work.owners {
+		if chargingOwnerOnline(work.sm, owner) {
+			owners = append(owners, owner)
+		}
+	}
+	sort.Slice(owners, func(i, j int) bool {
+		if owners[i].upf != owners[j].upf {
+			return owners[i].upf < owners[j].upf
+		}
+		return owners[i].rg < owners[j].rg
+	})
+	return owners
 }
 
 func stopChargingTimers(sm *smf_context.SMContext) {
@@ -474,19 +595,43 @@ func stopChargingTimers(sm *smf_context.SMContext) {
 // flushPendingUsage requires SMLock. Usage reported while a usage Update waited
 // for its retry is held back; send it once the session can account again, since an
 // online UPF that exhausted its quota will not report again by itself.
-func (p *Processor) flushPendingUsage(sm *smf_context.SMContext) {
+func (p *Processor) flushPendingUsage(sm *smf_context.SMContext) map[chargingOwner]bool {
 	if len(sm.UrrReports) == 0 || sm.ChargingReleaseRequested() {
-		return
+		return nil
 	}
 	if _, pending := p.chargingWork.Load(sm.Ref); pending {
-		return
+		return nil
 	}
 	if state, lastErr := sm.ChargingUpdateResult(); state != smf_context.ChargingUpdateIdle {
 		logger.ChargingLog.Debugf("Hold %d usage reports for %s: update state=%d err=%v",
 			len(sm.UrrReports), sm.Ref, state, lastErr)
-		return
+		return nil
+	}
+	covered := make(map[chargingOwner]bool)
+	for _, entry := range buildMultiUnitUsage(sm, sm.UrrReports) {
+		if entry.RequestedUnit != nil {
+			covered[chargingOwner{rg: entry.RatingGroup, upf: entry.UPFID}] = true
+		}
 	}
 	p.ReportUsageAndUpdateQuota(sm)
+	return covered
+}
+
+// finishChargingUpdateRetry requires SMLock and runs once a retried Update is
+// no longer pending: first send usage held back during the backoff, then ask
+// for credit the abandoned Update may have lost.
+func (p *Processor) finishChargingUpdateRetry(sm *smf_context.SMContext, work *chargingWork) {
+	covered := p.flushPendingUsage(sm)
+	var owners []chargingOwner
+	for _, owner := range work.refreshQuota {
+		if !covered[owner] {
+			owners = append(owners, owner)
+		}
+	}
+	if _, pending := p.chargingWork.Load(sm.Ref); pending {
+		return
+	}
+	p.requestFreshQuota(sm, owners)
 }
 
 func (p *Processor) dropChargingReports(sm *smf_context.SMContext, reason error) {
@@ -501,18 +646,23 @@ func (p *Processor) dropChargingReports(sm *smf_context.SMContext, reason error)
 // RunChargingRetries examines only work retained in this process, with a bounded retry budget.
 // Pending requests are not persisted or restored after restart.
 // Ordinary callers and retries serialize through the original session's SMLock.
+// A pass never waits for a slow session: each session runs in its own worker,
+// at most one at a time per session and chargingRetryWorkers in total.
 func (p *Processor) RunChargingRetries(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var inFlight sync.WaitGroup
+	defer inFlight.Wait()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		p.retryPendingCharging(ctx, time.Now())
+		p.dispatchChargingRetries(ctx, time.Now(), &inFlight)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-p.retryKick():
 		}
 	}
 }
@@ -521,10 +671,31 @@ func (p *Processor) RunChargingRetries(ctx context.Context) {
 // so one unreachable NF cannot serialize every other session behind it.
 const chargingRetryWorkers = 16
 
-// retryPendingCharging runs each due session in its own worker, bounded by
-// chargingRetryWorkers. A session appears once per pass and the pass waits for
-// its workers, so no session is processed concurrently with itself.
-func (p *Processor) retryPendingCharging(ctx context.Context, now time.Time) {
+func (p *Processor) retrySlots() chan struct{} {
+	p.retryInit.Do(func() {
+		p.retrySlotCh = make(chan struct{}, chargingRetryWorkers)
+		p.retryKickCh = make(chan struct{}, 1)
+	})
+	return p.retrySlotCh
+}
+
+func (p *Processor) retryKick() chan struct{} {
+	p.retrySlots()
+	return p.retryKickCh
+}
+
+// kickChargingRetries wakes the background worker without waiting for its tick.
+func (p *Processor) kickChargingRetries() {
+	select {
+	case p.retryKick() <- struct{}{}:
+	default:
+	}
+}
+
+// dispatchChargingRetries starts a worker for every session with pending work
+// that is not already being processed and returns without waiting for them.
+// A session whose worker is still running is skipped until a later pass.
+func (p *Processor) dispatchChargingRetries(ctx context.Context, now time.Time, wg *sync.WaitGroup) {
 	seen := make(map[*smf_context.SMContext]struct{})
 	var sessions []*smf_context.SMContext
 	collect := func(sm *smf_context.SMContext) {
@@ -542,27 +713,49 @@ func (p *Processor) retryPendingCharging(ctx context.Context, now time.Time) {
 		return true
 	})
 
-	slots := make(chan struct{}, chargingRetryWorkers)
-	var wg sync.WaitGroup
+	slots := p.retrySlots()
 	for _, sm := range sessions {
-		select {
-		case <-ctx.Done():
-		case slots <- struct{}{}:
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() { <-slots }()
-				p.retryChargingSession(ctx, sm, now)
-			}()
+		if ctx.Err() != nil {
+			return
+		}
+		if _, busy := p.retryInFlight.LoadOrStore(sm, struct{}{}); busy {
 			continue
 		}
-		break
+		select {
+		case slots <- struct{}{}:
+		default:
+			// Every worker is busy; this session waits for a later pass.
+			p.retryInFlight.Delete(sm)
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer p.retryInFlight.Delete(sm)
+			defer func() { <-slots }()
+			p.retryChargingSession(ctx, sm, now)
+		}()
 	}
+}
+
+// retryPendingCharging runs one pass and waits for it; tests use it to step
+// the worker deterministically.
+func (p *Processor) retryPendingCharging(ctx context.Context, now time.Time) {
+	var wg sync.WaitGroup
+	p.dispatchChargingRetries(ctx, now, &wg)
 	wg.Wait()
 }
 
+// chargingRetryLockedDelay re-wakes the worker when a session was busy, e.g.
+// when an AMF request queued work and still held SMLock at the wake-up.
+const chargingRetryLockedDelay = 50 * time.Millisecond
+
 func (p *Processor) retryChargingSession(ctx context.Context, sm *smf_context.SMContext, now time.Time) {
-	if ctx.Err() != nil || !sm.SMLock.TryLock() {
+	if ctx.Err() != nil {
+		return
+	}
+	if !sm.SMLock.TryLock() {
+		time.AfterFunc(chargingRetryLockedDelay, p.kickChargingRetries)
 		return
 	}
 	defer sm.SMLock.Unlock()
@@ -584,11 +777,13 @@ func (p *Processor) retryChargingWork(ctx context.Context, sm *smf_context.SMCon
 		p.dropChargingWork(work, fmt.Errorf("session context was removed"))
 		return
 	}
-	if !work.retryable || work.attempts >= chargingMaxRetries {
-		p.dropChargingWork(work, fmt.Errorf("charging work cannot be retried"))
-		if work.quotaDelivery {
-			p.flushPendingUsage(sm)
+	defer func() {
+		if work.kind == smf_context.CHARGING_UPDATE && !p.chargingWorkPending(work) {
+			p.finishChargingUpdateRetry(sm, work)
 		}
+	}()
+	if !work.retryable || work.exhausted(now) {
+		p.dropChargingWork(work, fmt.Errorf("charging work cannot be retried"))
 		return
 	}
 	if now.Before(work.retryAt) {
@@ -596,20 +791,12 @@ func (p *Processor) retryChargingWork(ctx context.Context, sm *smf_context.SMCon
 	}
 	if !sm.BeginChargingRetry(work.kind) {
 		p.dropChargingWork(work, fmt.Errorf("pending charging invocation is unavailable"))
-		if work.quotaDelivery {
-			p.flushPendingUsage(sm)
-		}
 		return
 	}
 	work.attempts++
-	if _, err := p.runChargingWork(ctx, work, nil); err != nil {
-		if _, pending := p.chargingWork.Load(sm.Ref); pending {
-			logger.ChargingLog.Warnf("Charging retry for %s deferred: %v", sm.Ref, err)
-			return
-		}
-	}
-	if work.quotaDelivery {
-		p.flushPendingUsage(sm)
+	work.now = now
+	if _, err := p.runChargingWork(ctx, work, nil); err != nil && p.chargingWorkPending(work) {
+		logger.ChargingLog.Warnf("Charging retry for %s deferred: %v", sm.Ref, err)
 	}
 }
 
