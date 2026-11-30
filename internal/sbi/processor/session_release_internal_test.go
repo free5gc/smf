@@ -697,3 +697,113 @@ func TestChargingReleaseDoesNotBlockAMFResponse(t *testing.T) {
 		})
 	}
 }
+
+// A UE that never answers the Release Command must still release its PCF
+// policy, policy-owned charging data and UDM subscription.
+func TestT3592ExpiryQueuesPolicyCleanup(t *testing.T) {
+	p, sm := chargingReleaseOrderSession(t)
+	sm.SMPolicyID = chargingReleaseOrderPolicyID
+	var chfReleases, policyDeletes, notifications atomic.Int32
+	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/release"):
+			chfReleases.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/delete"):
+			policyDeletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == chargingReleasedPath:
+			notifications.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	sm.SmStatusNotifyUri = server.URL + chargingReleasedPath
+	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+	sm.SelectedPCFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, server.URL)
+
+	p.handleT3592Expiry(sm)
+	require.Equal(t, int32(1), notifications.Load())
+	_, queued := p.chargingReleases.Load(sm.Ref)
+	require.True(t, queued, "T3592 expiry must queue NF cleanup")
+
+	retryChargingNow(p)
+	require.Eventually(t, func() bool { return smf_context.GetSMContextByRef(sm.Ref) == nil },
+		time.Second, time.Millisecond)
+	require.Equal(t, int32(1), chfReleases.Load())
+	require.Equal(t, int32(1), policyDeletes.Load())
+	require.Equal(t, int32(1), notifications.Load(), "the expiry already notified the AMF")
+}
+
+// One session blocked on an unreachable NF must not hold back the others.
+func TestChargingRetriesRunSessionsConcurrently(t *testing.T) {
+	p, slow := chargingReleaseOrderSession(t)
+	fast := smf_context.NewSMContext("imsi-208930000001227", 2)
+	require.NotNil(t, fast)
+	t.Cleanup(func() { smf_context.RemoveSMContext(fast.Ref) })
+	fast.Smf_PDUSess_SmContextCreateData = &models.Smf_PDUSess_SmContextCreateData{
+		Supi: "imsi-208930000001227", PduSessionId: 2, Dnn: "internet",
+		SNssai: &models.Snssai{Sst: 1, Sd: "010203"},
+	}
+	fast.SetState(smf_context.Active)
+	fast.PFCPReleaseDone = true
+	fast.ChargingDataRef = "charging-1227"
+	fast.ChargingInfo[1] = &smf_context.ChargingInfo{
+		RatingGroup: 10, UpfId: "upf-a",
+		ChargingMethod: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING,
+	}
+	fast.UrrReports = []smf_context.UsageReport{{
+		UrrId: 1, UpfId: "upf-a", TotalVolume: 40,
+		ReportTpye: models.Chf_ConvCharging_TriggerType_FINAL,
+	}}
+
+	blocked, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	t.Cleanup(release)
+	serve := func(block bool) *httptest.Server {
+		var calls atomic.Int32
+		return chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var request models.Chf_ConvCharging_ChargingDataRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+			if calls.Add(1) == 1 {
+				chargingReleaseOrderFailure(t, w)
+				return
+			}
+			if block {
+				close(blocked)
+				<-unblock
+			}
+			chargingSuccess(t, w, &request)
+		})
+	}
+	slow.SelectedCHFProfile = chargingReleaseOrderProfile(
+		models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, serve(true).URL)
+	fast.SelectedCHFProfile = chargingReleaseOrderProfile(
+		models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, serve(false).URL)
+	p.ReportUsageAndUpdateQuota(slow)
+	p.ReportUsageAndUpdateQuota(fast)
+
+	done := make(chan struct{})
+	go func() { defer close(done); retryChargingNow(p) }()
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("slow session retry did not start")
+	}
+	require.Eventually(t, func() bool {
+		state, err := fast.ChargingUpdateResult()
+		_, pending := p.chargingWork.Load(fast.Ref)
+		return state == smf_context.ChargingUpdateIdle && err == nil && !pending
+	}, time.Second, time.Millisecond, "a blocked session must not delay other sessions")
+	release()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("retry pass did not finish")
+	}
+	state, err := slow.ChargingUpdateResult()
+	require.Equal(t, smf_context.ChargingUpdateIdle, state)
+	require.NoError(t, err)
+}

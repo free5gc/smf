@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/free5gc/openapi/models"
@@ -411,17 +412,50 @@ func (p *Processor) runChargingWork(
 	return response, nil
 }
 
-// dropChargingWork requires SMLock. Discard the resource rather than reissue an
-// ambiguous debit under a fresh invocation; retain the failed outcome in the session.
+// dropChargingWork requires SMLock. It ends one invocation after a permanent
+// failure or exhausted retries. An ambiguous debit is never reissued under a
+// fresh invocation, but only a failed Release ends charging for the session:
+//   - Release: final settlement is abandoned and remaining usage is dropped.
+//   - Update acknowledged by CHF, only UPF quota delivery unconfirmed: the CHF
+//     result stands, so the quota-pending state is cleared and accounting goes on.
+//   - Update without a CHF acknowledgement: that report batch is dropped (its
+//     outcome is unknown), later usage keeps flowing and the final Release is
+//     still sent under a new invocation sequence (TS 32.290 clause 5.5.3).
 func (p *Processor) dropChargingWork(work *chargingWork, reason error) {
 	sm := work.sm
 	ref, request, snapshotErr := sm.PendingChargingRequest(work.kind)
 	body, encodeErr := json.Marshal(request)
 	reason = errors.Join(reason, snapshotErr, encodeErr)
-	logger.ChargingLog.Errorf(
-		"Drop charging work: supi=%s session=%s ref=%s type=%d retries=%d acknowledged=%t reason=%v request=%s reports=%+v",
-		sm.Supi, sm.Ref, ref, work.kind, work.attempts, work.chfResponse != nil, reason, body, work.reports)
-	p.dropChargingReports(sm, reason)
+	switch {
+	case work.kind == smf_context.CHARGING_RELEASE:
+		logger.ChargingLog.Errorf(
+			"Abandon charging release: supi=%s session=%s ref=%s retries=%d reason=%v request=%s reports=%+v",
+			sm.Supi, sm.Ref, ref, work.attempts, reason, body, work.reports)
+		p.dropChargingReports(sm, reason)
+		stopChargingTimers(sm)
+		sm.AbandonChargingRelease(reason)
+	case work.chfResponse != nil:
+		logger.ChargingLog.Warnf(
+			"Charging quota delivery unconfirmed, continue accounting: supi=%s session=%s ref=%s retries=%d reason=%v",
+			sm.Supi, sm.Ref, ref, work.attempts, reason)
+		sm.AbandonChargingUpdate(reason)
+	default:
+		logger.ChargingLog.Errorf(
+			"Abandon charging update: supi=%s session=%s ref=%s retries=%d reason=%v request=%s reports=%+v",
+			sm.Supi, sm.Ref, ref, work.attempts, reason, body, work.reports)
+		if !work.usageConsumed {
+			count := len(work.reports)
+			if len(sm.UrrReports) >= count && slices.Equal(sm.UrrReports[:count], work.reports) {
+				sm.UrrReports = sm.UrrReports[count:]
+			}
+			work.usageConsumed = true
+		}
+		sm.AbandonChargingUpdate(reason)
+	}
+	p.chargingWork.CompareAndDelete(sm.Ref, work)
+}
+
+func stopChargingTimers(sm *smf_context.SMContext) {
 	for _, info := range sm.ChargingInfo {
 		if info == nil {
 			continue
@@ -435,8 +469,24 @@ func (p *Processor) dropChargingWork(work *chargingWork, reason error) {
 			info.EventLimitExpiryTimer = nil
 		}
 	}
-	sm.AbandonCharging(reason)
-	p.chargingWork.CompareAndDelete(sm.Ref, work)
+}
+
+// flushPendingUsage requires SMLock. Usage reported while a usage Update waited
+// for its retry is held back; send it once the session can account again, since an
+// online UPF that exhausted its quota will not report again by itself.
+func (p *Processor) flushPendingUsage(sm *smf_context.SMContext) {
+	if len(sm.UrrReports) == 0 || sm.ChargingReleaseRequested() {
+		return
+	}
+	if _, pending := p.chargingWork.Load(sm.Ref); pending {
+		return
+	}
+	if state, lastErr := sm.ChargingUpdateResult(); state != smf_context.ChargingUpdateIdle {
+		logger.ChargingLog.Debugf("Hold %d usage reports for %s: update state=%d err=%v",
+			len(sm.UrrReports), sm.Ref, state, lastErr)
+		return
+	}
+	p.ReportUsageAndUpdateQuota(sm)
 }
 
 func (p *Processor) dropChargingReports(sm *smf_context.SMContext, reason error) {
@@ -467,45 +517,100 @@ func (p *Processor) RunChargingRetries(ctx context.Context) {
 	}
 }
 
+// chargingRetryWorkers bounds how many sessions run CHF/PCF/UDM I/O at once,
+// so one unreachable NF cannot serialize every other session behind it.
+const chargingRetryWorkers = 16
+
+// retryPendingCharging runs each due session in its own worker, bounded by
+// chargingRetryWorkers. A session appears once per pass and the pass waits for
+// its workers, so no session is processed concurrently with itself.
 func (p *Processor) retryPendingCharging(ctx context.Context, now time.Time) {
+	seen := make(map[*smf_context.SMContext]struct{})
+	var sessions []*smf_context.SMContext
+	collect := func(sm *smf_context.SMContext) {
+		if _, dup := seen[sm]; !dup {
+			seen[sm] = struct{}{}
+			sessions = append(sessions, sm)
+		}
+	}
 	p.chargingWork.Range(func(_, value any) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		work := value.(*chargingWork)
-		sm := work.sm
-		if !sm.SMLock.TryLock() {
-			return true
-		}
-		defer sm.SMLock.Unlock()
-		current, exists := p.chargingWork.Load(sm.Ref)
-		if !exists || current != work {
-			return true
-		}
-		if smf_context.GetSMContextByRef(sm.Ref) != sm {
-			p.dropChargingWork(work, fmt.Errorf("session context was removed"))
-			return true
-		}
-		if !work.retryable || work.attempts >= chargingMaxRetries {
-			p.dropChargingWork(work, fmt.Errorf("charging work cannot be retried"))
-			return true
-		}
-		if now.Before(work.retryAt) {
-			return true
-		}
-		if !sm.BeginChargingRetry(work.kind) {
-			p.dropChargingWork(work, fmt.Errorf("pending charging invocation is unavailable"))
-			return true
-		}
-		work.attempts++
-		if _, err := p.runChargingWork(ctx, work, nil); err != nil {
-			if _, pending := p.chargingWork.Load(sm.Ref); pending {
-				logger.ChargingLog.Warnf("Charging retry for %s deferred: %v", sm.Ref, err)
-			}
-		}
+		collect(value.(*chargingWork).sm)
 		return true
 	})
-	p.retryChargingReleases(ctx, now)
+	p.chargingReleases.Range(func(_, value any) bool {
+		collect(value.(*chargingReleaseContinuation).sm)
+		return true
+	})
+
+	slots := make(chan struct{}, chargingRetryWorkers)
+	var wg sync.WaitGroup
+	for _, sm := range sessions {
+		select {
+		case <-ctx.Done():
+		case slots <- struct{}{}:
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				p.retryChargingSession(ctx, sm, now)
+			}()
+			continue
+		}
+		break
+	}
+	wg.Wait()
+}
+
+func (p *Processor) retryChargingSession(ctx context.Context, sm *smf_context.SMContext, now time.Time) {
+	if ctx.Err() != nil || !sm.SMLock.TryLock() {
+		return
+	}
+	defer sm.SMLock.Unlock()
+	p.retryChargingWork(ctx, sm, now)
+	p.retryChargingRelease(ctx, sm, now)
+}
+
+// retryChargingWork requires SMLock.
+func (p *Processor) retryChargingWork(ctx context.Context, sm *smf_context.SMContext, now time.Time) {
+	value, exists := p.chargingWork.Load(sm.Ref)
+	if !exists {
+		return
+	}
+	work := value.(*chargingWork)
+	if work.sm != sm {
+		return
+	}
+	if smf_context.GetSMContextByRef(sm.Ref) != sm {
+		p.dropChargingWork(work, fmt.Errorf("session context was removed"))
+		return
+	}
+	if !work.retryable || work.attempts >= chargingMaxRetries {
+		p.dropChargingWork(work, fmt.Errorf("charging work cannot be retried"))
+		if work.quotaDelivery {
+			p.flushPendingUsage(sm)
+		}
+		return
+	}
+	if now.Before(work.retryAt) {
+		return
+	}
+	if !sm.BeginChargingRetry(work.kind) {
+		p.dropChargingWork(work, fmt.Errorf("pending charging invocation is unavailable"))
+		if work.quotaDelivery {
+			p.flushPendingUsage(sm)
+		}
+		return
+	}
+	work.attempts++
+	if _, err := p.runChargingWork(ctx, work, nil); err != nil {
+		if _, pending := p.chargingWork.Load(sm.Ref); pending {
+			logger.ChargingLog.Warnf("Charging retry for %s deferred: %v", sm.Ref, err)
+			return
+		}
+	}
+	if work.quotaDelivery {
+		p.flushPendingUsage(sm)
+	}
 }
 
 func chargingRetryDelay(attempt int) time.Duration {

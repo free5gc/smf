@@ -1686,13 +1686,22 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 			if rspData.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
 				smContext.Log.Warnf("%v", rspData.Cause)
 			}
-		}, func() {
-			smContext.Log.Warn("T3592 Expires 3 times, abort notification procedure")
-			smContext.SMLock.Lock()
-			smContext.T3592 = nil
-			p.SendReleaseNotification(smContext)
-			smContext.SMLock.Unlock()
-		})
+		}, func() { p.handleT3592Expiry(smContext) })
+	}
+}
+
+// handleT3592Expiry runs when the UE never answered the PDU Session Release
+// Command. N1 Release Complete will not arrive, so queue the remaining cleanup:
+// the retry worker settles charging and then terminates the PCF policy and the
+// UDM SDM subscription.
+func (p *Processor) handleT3592Expiry(smContext *smf_context.SMContext) {
+	smContext.Log.Warn("T3592 Expires 3 times, abort notification procedure")
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+	smContext.T3592 = nil
+	p.SendReleaseNotification(smContext)
+	if smf_context.GetSMContextByRef(smContext.Ref) == smContext {
+		p.queueSMContextRelease(smContext, false)
 	}
 }
 

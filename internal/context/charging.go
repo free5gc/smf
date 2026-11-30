@@ -141,18 +141,35 @@ func (smContext *SMContext) FinishChargingRelease(err error) {
 	}
 }
 
-// AbandonCharging stops this resource after a permanent failure or exhausted retries.
-// Never replace an uncertain invocation with a new sequence or report it as success.
-func (smContext *SMContext) AbandonCharging(err error) {
+// AbandonChargingUpdate ends one unsettled Update invocation after a permanent
+// failure or exhausted retries. The charging session itself stays open: later
+// usage starts a fresh invocation and the final Release is still sent with a
+// new sequence number (TS 32.290 clause 5.5.3).
+func (smContext *SMContext) AbandonChargingUpdate(err error) {
+	smContext.chargingMu.Lock()
+	defer smContext.chargingMu.Unlock()
+	smContext.chargingUpdateState = ChargingUpdateIdle
+	smContext.chargingUpdateLastErr = err
+	smContext.chargingUpdateRequest = nil
+}
+
+// AbandonChargingRelease stops final settlement after a permanent failure or
+// exhausted retries. Never replace an uncertain invocation with a new sequence
+// or report it as success.
+func (smContext *SMContext) AbandonChargingRelease(err error) {
 	smContext.chargingMu.Lock()
 	defer smContext.chargingMu.Unlock()
 	smContext.chargingReleaseRequested = true
 	smContext.chargingReleaseState = ChargingReleaseAbandoned
 	smContext.chargingReleaseLastErr = err
-	smContext.chargingUpdateState = ChargingUpdateFailed
-	smContext.chargingUpdateLastErr = err
-	smContext.chargingUpdateRequest = nil
 	smContext.chargingReleaseRequest = nil
+}
+
+// ChargingReleaseRequested reports whether termination has been requested.
+func (smContext *SMContext) ChargingReleaseRequested() bool {
+	smContext.chargingMu.Lock()
+	defer smContext.chargingMu.Unlock()
+	return smContext.chargingReleaseRequested
 }
 
 // ChargingReleaseResult returns state and failure details in one locked snapshot.

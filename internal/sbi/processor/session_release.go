@@ -153,43 +153,39 @@ func (work *chargingReleaseContinuation) scheduleCleanupRetry(stage string, err 
 	return true
 }
 
-func (p *Processor) retryChargingReleases(ctx context.Context, now time.Time) {
-	p.chargingReleases.Range(func(_, value any) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		work := value.(*chargingReleaseContinuation)
-		sm := work.sm
-		if !sm.SMLock.TryLock() {
-			return true
-		}
-		defer sm.SMLock.Unlock()
-		current, exists := p.chargingReleases.Load(sm.Ref)
-		if !exists || current != work {
-			return true
-		}
-		if smf_context.GetSMContextByRef(sm.Ref) != sm {
-			p.chargingReleases.CompareAndDelete(sm.Ref, work)
-			return true
-		}
-		if work.removalScheduled || now.Before(work.retryAt) {
-			return true
-		}
-		// The existing invocation owns its bounded retries. Cleanup resumes
-		// after it succeeds or is explicitly abandoned and removed.
-		if _, pending := p.chargingWork.Load(sm.Ref); pending {
-			return true
-		}
-		if err := p.startChargingRelease(ctx, sm); err != nil {
-			sm.Log.Warnf("Final charging settlement remains pending: %v", err)
-			return true
-		}
-		if work.cleanupRequested {
-			p.completeSMContextRelease(ctx, work)
-		} else {
-			// UE/AMF completion will explicitly request removal later.
-			p.chargingReleases.CompareAndDelete(sm.Ref, work)
-		}
-		return true
-	})
+// retryChargingRelease requires SMLock.
+func (p *Processor) retryChargingRelease(ctx context.Context, sm *smf_context.SMContext, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
+	value, exists := p.chargingReleases.Load(sm.Ref)
+	if !exists {
+		return
+	}
+	work := value.(*chargingReleaseContinuation)
+	if work.sm != sm {
+		return
+	}
+	if smf_context.GetSMContextByRef(sm.Ref) != sm {
+		p.chargingReleases.CompareAndDelete(sm.Ref, work)
+		return
+	}
+	if work.removalScheduled || now.Before(work.retryAt) {
+		return
+	}
+	// The existing invocation owns its bounded retries. Cleanup resumes
+	// after it succeeds or is explicitly abandoned and removed.
+	if _, pending := p.chargingWork.Load(sm.Ref); pending {
+		return
+	}
+	if err := p.startChargingRelease(ctx, sm); err != nil {
+		sm.Log.Warnf("Final charging settlement remains pending: %v", err)
+		return
+	}
+	if work.cleanupRequested {
+		p.completeSMContextRelease(ctx, work)
+	} else {
+		// UE/AMF completion will explicitly request removal later.
+		p.chargingReleases.CompareAndDelete(sm.Ref, work)
+	}
 }
