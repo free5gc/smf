@@ -102,8 +102,12 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	// A new decision from the PCF: the PCC rule reports it leads to are bounded afresh.
-	smContext.RuleReportRounds = 0
+	// PCC rules provided by the PCF on its own initiative: their reports are bounded afresh.
+	if decision != nil {
+		for id := range decision.PccRules {
+			delete(smContext.RuleReportRounds, id)
+		}
+	}
 	if err := p.enforceSmPolicyDecision(smContext, decision); err != nil {
 		smContext.Log.Errorf("SMPolicyUpdateNotify err: %+v", err)
 		// TODO: Response data type -

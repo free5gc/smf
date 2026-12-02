@@ -19,6 +19,12 @@ func (e *PccRuleError) Error() string { return e.err.Error() }
 
 func (e *PccRuleError) Unwrap() error { return e.err }
 
+// RuleReportRound counts the consecutive reports of a PCC rule failing with FailureCode.
+type RuleReportRound struct {
+	FailureCode models.Pcf_SMPolCtrl_FailureCode
+	Count       int
+}
+
 // ruleFailure is the failure of one PCC rule, with the failure code reported to the PCF.
 type ruleFailure struct {
 	code models.Pcf_SMPolCtrl_FailureCode

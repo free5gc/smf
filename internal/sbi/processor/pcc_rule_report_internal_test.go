@@ -434,37 +434,128 @@ func TestRuleReportResponseFailingAgainIsBounded(t *testing.T) {
 	}
 	require.False(t, hasPccRule(sm, "PccRuleId-3"))
 	require.True(t, hasPccRule(sm, ruleReportTestPccRule))
+
+	// Another PCC rule failing in a decision the PCF returns to another SM policy update, e.g. an
+	// access network information report, is still reported, once.
+	p.enforceSmPolicyUpdateResponse(sm.Ref, ruleReportTestDecision(t,
+		`"PccRuleId-5":{"pccRuleId":"PccRuleId-5","precedence":105,"refQosData":["QosId-unknown"],`+
+			`"flowInfos":[{"flowDescription":"permit out 17 from 192.0.2.205/32 9999 to assigned"}]}`))
+	require.Eventually(t, func() bool { return len(pcf.received()) == 2+maxRuleReportRounds },
+		2*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	updates = pcf.received()
+	require.Len(t, updates, 2+maxRuleReportRounds)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{"PccRuleId-5"},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+	}}, updates[1+maxRuleReportRounds].RuleReports)
 }
 
-// A decision returned once the PCC rule reports are bounded is still enforced: the PCC rules it
-// removes are removed, only the PCC rules failing again are not reported again. A decision then
-// enforced successfully bounds the reports afresh.
+// failingRuleReportTestRule is a PCC rule failing with UNKNOWN_REF_ID, as the QoS data it
+// refers to is unknown.
+const failingRuleReportTestRule = `"PccRuleId-3":{"pccRuleId":"PccRuleId-3","precedence":101,` +
+	`"refQosData":["QosId-unknown"],"flowInfos":[{"flowDescription":` +
+	`"permit out 17 from 192.0.2.203/32 9999 to assigned"}]}`
+
+// validRuleReportTestRule is a PCC rule that can be installed.
+const validRuleReportTestRule = `"PccRuleId-4":{"pccRuleId":"PccRuleId-4","precedence":102,` +
+	`"refQosData":["` + ruleReportTestQosID + `"],"flowInfos":[{"flowDescription":` +
+	`"permit out 17 from 192.0.2.204/32 9999 to assigned"}]}`
+
+func ruleReportTestDecision(t *testing.T, pccRules string) *models.Pcf_SMPolCtrl_SmPolicyDecision {
+	t.Helper()
+	decision := new(models.Pcf_SMPolCtrl_SmPolicyDecision)
+	require.NoError(t, json.Unmarshal([]byte(`{"pccRules":{`+pccRules+`}}`), decision))
+	return decision
+}
+
+func setRuleReportRound(sm *smf_context.SMContext, id string, code models.Pcf_SMPolCtrl_FailureCode) {
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	sm.RuleReportRounds = map[string]smf_context.RuleReportRound{
+		id: {FailureCode: code, Count: maxRuleReportRounds},
+	}
+}
+
+// A decision returned once a PCC rule is no longer reported is still enforced: the PCC rules it
+// removes are removed, only the PCC rule failing again for the same reason is not reported again.
 func TestRuleReportResponseEnforcedOnceBounded(t *testing.T) {
 	p, sm, pcf := newRuleReportTestSession(t)
-	sm.SMLock.Lock()
-	sm.RuleReportRounds = maxRuleReportRounds
-	sm.SMLock.Unlock()
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID)
 
 	var decision models.Pcf_SMPolCtrl_SmPolicyDecision
 	require.NoError(t, json.Unmarshal([]byte(`{"pccRules":{"`+ruleReportTestPccRule+`":null,`+
-		`"PccRuleId-3":{"pccRuleId":"PccRuleId-3","precedence":101,"refQosData":["QosId-unknown"],`+
-		`"flowInfos":[{"flowDescription":"permit out 17 from 192.0.2.203/32 9999 to assigned"}]}},`+
-		`"qosDecs":{"`+ruleReportTestQosID+`":null}}`), &decision))
+		failingRuleReportTestRule+`},"qosDecs":{"`+ruleReportTestQosID+`":null}}`), &decision))
 	p.enforceSmPolicyUpdateResponse(sm.Ref, &decision)
 
 	require.False(t, hasPccRule(sm, ruleReportTestPccRule), "removal enforced")
 	require.False(t, hasPccRule(sm, "PccRuleId-3"))
 	time.Sleep(100 * time.Millisecond)
 	require.Empty(t, pcf.received(), "not reported again")
+}
 
-	p.enforceSmPolicyUpdateResponse(sm.Ref, &models.Pcf_SMPolCtrl_SmPolicyDecision{
-		PolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
-			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_PLMN_CH,
-		},
-	})
+// The bound applies per PCC rule and failure code: once a PCC rule is no longer reported, another
+// PCC rule failing, here as it is not installed with it, is still reported (TS 29.512 clause
+// 4.2.4.15).
+func TestRuleReportBoundKeepsNewFailures(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID)
+
+	p.enforceSmPolicyUpdateResponse(sm.Ref,
+		ruleReportTestDecision(t, failingRuleReportTestRule+`,`+validRuleReportTestRule))
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{"PccRuleId-4"},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+	}}, pcf.received()[0].RuleReports)
+	require.False(t, hasPccRule(sm, "PccRuleId-4"))
+}
+
+// A PCC rule no longer reported is reported again when it fails for another reason.
+func TestRuleReportBoundKeepsOtherFailureCode(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_INCOR_FLOW_INFO)
+
+	p.enforceSmPolicyUpdateResponse(sm.Ref, ruleReportTestDecision(t, failingRuleReportTestRule))
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{"PccRuleId-3"},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+	}}, pcf.received()[0].RuleReports)
 	sm.SMLock.Lock()
 	defer sm.SMLock.Unlock()
-	require.Zero(t, sm.RuleReportRounds)
+	require.Equal(t, smf_context.RuleReportRound{
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID, Count: 1,
+	}, sm.RuleReportRounds["PccRuleId-3"])
+}
+
+// The count of a PCC rule is reset once it is installed, or provided by the PCF on its own
+// initiative.
+func TestRuleReportBoundReset(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	setRuleReportRound(sm, "PccRuleId-4", models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL)
+
+	p.enforceSmPolicyUpdateResponse(sm.Ref, ruleReportTestDecision(t, validRuleReportTestRule))
+
+	require.True(t, hasPccRule(sm, "PccRuleId-4"))
+	sm.SMLock.Lock()
+	require.NotContains(t, sm.RuleReportRounds, "PccRuleId-4")
+	sm.SMLock.Unlock()
+
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID)
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	p.HandleSMPolicyUpdateNotify(ginCtx, models.Pcf_SMPolCtrl_SmPolicyNotification{
+		SmPolicyDecision: ruleReportTestDecision(t, failingRuleReportTestRule),
+	}, sm.Ref)
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	require.NotContains(t, sm.RuleReportRounds, "PccRuleId-3")
+	require.Empty(t, pcf.received())
 }
 
 // The policies the PCF updates in its response to an access network information report are
