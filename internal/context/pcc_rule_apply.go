@@ -55,6 +55,33 @@ func (c *SMContext) preparePccRule(
 	return "", nil
 }
 
+// removePccRulesAndQosData removes the PCC rules and the QoS data that decision removes. It is not
+// recorded in a pccRuleUndo: the removal of a PCC rule shall never fail (TS 29.512 clauses
+// 4.2.3.16 and 4.2.4.15), so it is enforced even if another PCC rule of decision fails.
+func (c *SMContext) removePccRulesAndQosData(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) {
+	for id, pccModel := range decision.PccRules {
+		if pccModel != nil {
+			continue
+		}
+		srcPcc := c.PCCRules[id]
+		if srcPcc == nil {
+			c.Log.Warnf("PCCRule[%s] not exist", id)
+			continue
+		}
+		c.Log.Infof("Remove PCCRule[%s]", id)
+		c.PreRemoveDataPath(srcPcc.Datapath)
+		if err := checkUpPathChangeEvt(c, c.TrafficControlDatas[srcPcc.RefTcDataID()], nil); err != nil {
+			c.Log.Warnf("Check UpPathChgEvent err: %v", err)
+		}
+		delete(c.PCCRules, id)
+	}
+	for id, qos := range decision.QosDecs {
+		if qos == nil {
+			c.RemoveQFI(id)
+		}
+	}
+}
+
 // pccRuleUndo records the changes ApplyPccRules makes to the SM context before the decision is
 // known to be enforceable, to undo them if it is not.
 type pccRuleUndo struct {
@@ -78,7 +105,7 @@ func (u *pccRuleUndo) assignedQFI(qosID string) {
 	})
 }
 
-// retireDataPath retires the data path of a PCC rule removed or replaced, as PreRemoveDataPath:
+// retireDataPath retires the data path of a PCC rule replaced, as PreRemoveDataPath:
 // its rules are set to be removed from the UPF with the next PFCP modification.
 func (u *pccRuleUndo) retireDataPath(dp *DataPath) {
 	c := u.c

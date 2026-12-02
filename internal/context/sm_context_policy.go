@@ -87,11 +87,17 @@ func (c *SMContext) RemoveQosFlow(qfi uint8) {
 // ApplyPccRules enforces the PCC rules of decision all together: if one of them fails, none is
 // enforced and the SM context is left as it was, so that the PCC rules installed before keep their
 // previous definition (TS 29.512 clauses 4.2.3.16 and 4.2.4.15). The failure is returned as a
-// *PccRuleError.
+// *PccRuleError. The PCC rules and QoS data that decision removes are removed in any case: the
+// removal of a PCC rule shall never fail.
 func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) error {
 	if decision == nil {
 		return fmt.Errorf("SmPolicyDecision is nil")
 	}
+
+	// ==========================================================
+	// Level 0: removals - enforced first and never undone
+	// ==========================================================
+	c.removePccRulesAndQosData(decision)
 
 	finalPccRules := make(map[string]*PCCRule)
 	finalTcDatas := make(map[string]*TrafficControlData)
@@ -144,7 +150,7 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	// 1.1 New or modified PCC rules provisioned in decision
 	for id, pccModel := range decision.PccRules {
 		if pccModel == nil {
-			continue // removed in Level 2
+			continue // removed in Level 0
 		}
 		if err := queueRule(id, NewPCCRule(pccModel)); err != nil {
 			return err
@@ -201,21 +207,7 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	// Level 2：sequential execution of Two-Pass injection
 	// ==========================================================
 
-	// 2.1 Handle Removed PccRule (PccMode == nil)
 	var upPathChanges [][2]*TrafficControlData
-	for id, pccModel := range decision.PccRules {
-		if pccModel != nil {
-			continue
-		}
-		c.Log.Infof("Remove PCCRule[%s]", id)
-		if srcPcc := c.PCCRules[id]; srcPcc != nil {
-			undo.retireDataPath(srcPcc.Datapath)
-			upPathChanges = append(upPathChanges,
-				[2]*TrafficControlData{c.TrafficControlDatas[srcPcc.RefTcDataID()], nil})
-		} else {
-			c.Log.Warnf("PCCRule[%s] not exist", id)
-		}
-	}
 
 	// Shared logic for processing each rule in Pass 1 and Pass 2
 	processRule := func(id string, tgtPcc *PCCRule, pduChgDatas []*models.Pcf_SMPolCtrl_ChargingData) error {
@@ -297,12 +289,7 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 			c.Log.Warnf("Check UpPathChgEvent err: %v", err)
 		}
 	}
-	// Handle QoSData Deletion
-	for id, qos := range decision.QosDecs {
-		if qos == nil {
-			c.RemoveQFI(id)
-		}
-	}
+	// Release the QFIs of the QoS data no longer referred to
 	for qosID := range c.qosDataToQFI {
 		if finalQosDatas[qosID] == nil {
 			c.RemoveQFI(qosID)
