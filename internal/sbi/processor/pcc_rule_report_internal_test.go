@@ -436,6 +436,37 @@ func TestRuleReportResponseFailingAgainIsBounded(t *testing.T) {
 	require.True(t, hasPccRule(sm, ruleReportTestPccRule))
 }
 
+// A decision returned once the PCC rule reports are bounded is still enforced: the PCC rules it
+// removes are removed, only the PCC rules failing again are not reported again. A decision then
+// enforced successfully bounds the reports afresh.
+func TestRuleReportResponseEnforcedOnceBounded(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	sm.SMLock.Lock()
+	sm.RuleReportRounds = maxRuleReportRounds
+	sm.SMLock.Unlock()
+
+	var decision models.Pcf_SMPolCtrl_SmPolicyDecision
+	require.NoError(t, json.Unmarshal([]byte(`{"pccRules":{"`+ruleReportTestPccRule+`":null,`+
+		`"PccRuleId-3":{"pccRuleId":"PccRuleId-3","precedence":101,"refQosData":["QosId-unknown"],`+
+		`"flowInfos":[{"flowDescription":"permit out 17 from 192.0.2.203/32 9999 to assigned"}]}},`+
+		`"qosDecs":{"`+ruleReportTestQosID+`":null}}`), &decision))
+	p.enforceSmPolicyUpdateResponse(sm.Ref, &decision)
+
+	require.False(t, hasPccRule(sm, ruleReportTestPccRule), "removal enforced")
+	require.False(t, hasPccRule(sm, "PccRuleId-3"))
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, pcf.received(), "not reported again")
+
+	p.enforceSmPolicyUpdateResponse(sm.Ref, &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_PLMN_CH,
+		},
+	})
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	require.Zero(t, sm.RuleReportRounds)
+}
+
 // The policies the PCF updates in its response to an access network information report are
 // enforced as well (TS 29.512 clause 4.2.4.2): here it withdraws the AN_INFO trigger.
 func TestAccessNetworkInfoReportResponseIsEnforced(t *testing.T) {

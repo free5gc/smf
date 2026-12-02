@@ -18,7 +18,8 @@ const pccRuleEventCause = "PCC_RULE_EVENT"
 
 // maxRuleReportRounds bounds how many times in a row the SMF reports the PCC rules of an SM
 // policy decision returned to a PCC rule report that it cannot install either, so that a PCF
-// providing them again does not lead to an endless exchange.
+// providing them again does not lead to an endless exchange. Only the reports are bounded: the
+// decisions the PCF returns are always enforced.
 const maxRuleReportRounds = 3
 
 // reportPccRuleFailures reports the PCC rules the SMF failed to install, activate or enforce to
@@ -62,11 +63,8 @@ func (p *Processor) enforceSmPolicyUpdateResponse(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	if smContext.RuleReportRounds >= maxRuleReportRounds {
-		smContext.Log.Warnf("SM policy decision returned by the PCF not enforced: "+
-			"the PCC rules it returned failed %d times in a row", smContext.RuleReportRounds)
-		return
-	}
+	// The decision is enforced in any case, so that its other policies, e.g. the PCC rules it
+	// removes, apply even if some of its PCC rules fail again.
 	err := p.enforceSmPolicyDecision(smContext, decision)
 	var ruleErr *smf_context.PccRuleError
 	if !errors.As(err, &ruleErr) {
@@ -77,6 +75,11 @@ func (p *Processor) enforceSmPolicyUpdateResponse(
 		return
 	}
 	smContext.Log.Errorf("Enforce the SM policy decision returned by the PCF: %+v", err)
+	if smContext.RuleReportRounds >= maxRuleReportRounds {
+		smContext.Log.Warnf("PCC rules returned by the PCF not reported again: "+
+			"they failed %d times in a row", smContext.RuleReportRounds)
+		return
+	}
 	smContext.RuleReportRounds++
 	p.reportPccRuleFailures(smContext, ruleErr.RuleReports)
 }
