@@ -78,3 +78,65 @@ func TestSMPolicyUpdateNotifyReportsPFCPResult(t *testing.T) {
 		})
 	}
 }
+
+// An offline usage report may be acknowledged without granting new quota.
+// TS 29.512 V17.18.0, 4.2.3.2: a later valid policy update must still be processed.
+func TestOfflineChargingReportAllowsPolicyUpdate(t *testing.T) {
+	e := newReleasedTestEnv(t)
+	chfRequests := make(chan models.Chf_ConvCharging_ChargingDataRequest, 1)
+	chf := newUnencryptedHTTP2TestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/nchf-convergedcharging/v3/chargingdata/offline/update" {
+			http.NotFound(w, r)
+			return
+		}
+		var request models.Chf_ConvCharging_ChargingDataRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		chfRequests <- request
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{}`)); err != nil {
+			t.Error(err)
+		}
+	}))
+	e.sm.SelectedCHFProfile = models.Nrf_NFDisc_NFProfile{
+		NfServices: []models.Nrf_NFDisc_NFService{{
+			ServiceInstanceId: "offline", ServiceName: models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING,
+			Scheme: "http", NfServiceStatus: "REGISTERED", ApiPrefix: chf.URL,
+			Versions: []models.Nrf_NFMgmt_NFServiceVersion{{ApiVersionInUri: "v3", ApiFullVersion: "3.0.0"}},
+		}},
+	}
+	e.sm.ChargingDataRef = "offline"
+	e.sm.ChargingInfo[1] = &smf_context.ChargingInfo{
+		RatingGroup: 5, UpfId: "offline-upf",
+		ChargingMethod: models.Chf_ConvCharging_QuotaManagementIndicator_OFFLINE_CHARGING,
+	}
+	e.sm.UrrTable["offline-upf"] = map[uint32]*smf_context.UrrEntry{
+		1: {Rule: &smf_context.URR{URRID: 1}, State: smf_context.RULE_INITIAL, RefCount: 1},
+	}
+	e.sm.UrrReports = []smf_context.UsageReport{{
+		UrrId: 1, UpfId: "offline-upf", ReportTpye: models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT, TotalVolume: 300,
+	}}
+	e.sm.SessionRules["session"] = smf_context.NewSessionRule(&models.Pcf_SMPolCtrl_SessionRule{SessRuleId: "session"})
+	e.sm.SMLock.Lock()
+	e.p.ReportUsageAndUpdateQuota(e.sm)
+	e.sm.SMLock.Unlock()
+	require.Len(t, chfRequests, 1, "exercise successful offline charging, not a skipped or failed report")
+	usage := (<-chfRequests).MultipleUnitUsage
+	require.Len(t, usage, 1)
+	require.Nil(t, usage[0].RequestedUnit)
+	require.EqualValues(t, 300, usage[0].UsedUnitContainer[0].TotalVolume)
+	require.Empty(t, e.pfcp.requests, "an acknowledgement without new quota requires no N4 update")
+	e.sm.Tunnel.DataPathPool[1].FirstDPNode.UpLinkTunnel.PDR.FAR.State = smf_context.RULE_UPDATE
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/update", nil)
+	e.p.HandleSMPolicyUpdateNotify(c, models.Pcf_SMPolCtrl_SmPolicyNotification{
+		SmPolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{},
+	}, e.sm.Ref)
+	c.Writer.WriteHeaderNow()
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	require.Len(t, e.pfcp.requests, 1, "the policy update must reach the UPF")
+	require.Equal(t, smf_context.Active, e.sm.State())
+}
