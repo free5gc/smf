@@ -113,6 +113,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	smContext := smf_context.NewSMContext(createData.Supi, createData.PduSessionId)
 	smContext.SetState(smf_context.ActivePending)
 	smContext.Smf_PDUSess_SmContextCreateData = createData
+	smContext.UpdateAccessNetworkInfo(createData.UeLocation, createData.UeTimeZone)
 	smContext.SmStatusNotifyUri = createData.SmContextStatusUri
 
 	smContext.SMLock.Lock()
