@@ -206,7 +206,7 @@ func TestSmPolicyDeleteData(t *testing.T) {
 // The information the AMF provides completes the report: the location replaces the serving network.
 func TestCompleteAccessNetworkInfoReport(t *testing.T) {
 	report := &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{ServingNetwork: aniTestServingNetwork}
-	smf_context.CompleteAccessNetworkInfoReport(report, aniTestTimedUeLocation, "+08:00")
+	smf_context.CompleteAccessNetworkInfoReport(report, aniTestTimedUeLocation, time.Now(), "+08:00")
 	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
 		UserLocationInfo:     aniTestTimedUeLocation,
 		UserLocationInfoTime: &aniTestLocationTime,
@@ -215,8 +215,60 @@ func TestCompleteAccessNetworkInfoReport(t *testing.T) {
 
 	// Nothing from the AMF: the report is unchanged.
 	report = &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{ServingNetwork: aniTestServingNetwork}
-	smf_context.CompleteAccessNetworkInfoReport(report, nil, "")
+	smf_context.CompleteAccessNetworkInfoReport(report, nil, time.Time{}, "")
 	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{ServingNetwork: aniTestServingNetwork}, report)
+}
+
+// Only the age of the location provided: the time the UE location was last known is derived from it
+// (NOTE 1 of TS 29.512 clauses 4.2.4.9 and 4.2.5.4).
+func TestUserLocationTimeFromAge(t *testing.T) {
+	receivedAt := aniTestLocationTime.Add(3 * time.Minute)
+	eutraLocation := &models.UserLocation{EutraLocation: &models.EutraLocation{
+		Tai:                      &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
+		AgeOfLocationInformation: 3,
+	}}
+	bothLocation := &models.UserLocation{NrLocation: &models.NrLocation{
+		AgeOfLocationInformation: 10,
+		UeLocationTimestamp:      &aniTestLocationTime,
+	}}
+	noAgeLocation := &models.UserLocation{NrLocation: &models.NrLocation{}}
+	testCases := []struct {
+		name       string
+		ueLocation *models.UserLocation
+		receivedAt time.Time
+		want       *time.Time
+	}{
+		{"NR location age", aniTestUeLocation, receivedAt, &aniTestLocationTime},
+		{"E-UTRA location age", eutraLocation, receivedAt, &aniTestLocationTime},
+		{"timestamp preferred to age", bothLocation, receivedAt, &aniTestLocationTime},
+		{"age 0 or absent", noAgeLocation, receivedAt, nil},
+		{"reception time unknown", aniTestUeLocation, time.Time{}, nil},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{}
+			smf_context.CompleteAccessNetworkInfoReport(report, tc.ueLocation, tc.receivedAt, "")
+			require.Equal(t, tc.want, report.UserLocationInfoTime)
+		})
+	}
+
+	// Location received from the AMF: the time is derived for the report and the termination.
+	smContext := newAniTestSMContext(nil)
+	smContext.RecordSmPolicyDecision(&models.Pcf_SMPolCtrl_SmPolicyDecision{SuppFeat: smf_context.SmPolicySuppFeat})
+	decision := anInfoDecision(models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO)
+	smContext.RecordSmPolicyDecision(decision)
+	before := time.Now()
+	smContext.UpdateAccessNetworkInfo(aniTestUeLocation, "")
+	after := time.Now()
+	requireAgeTime := func(locationTime *time.Time) {
+		t.Helper()
+		require.NotNil(t, locationTime)
+		require.False(t, locationTime.Before(before.Add(-3*time.Minute)))
+		require.False(t, locationTime.After(after.Add(-3*time.Minute)))
+	}
+	report, _ := smContext.AccessNetworkInfoReport(decision)
+	requireAgeTime(report.UserLocationInfoTime)
+	requireAgeTime(smContext.SmPolicyDeleteData().UserLocationInfoTime)
 }
 
 func TestUpdateAccessNetworkInfo(t *testing.T) {

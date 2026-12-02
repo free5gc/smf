@@ -138,6 +138,8 @@ type SMContext struct {
 	AnInfoTriggerSet bool
 	// Access network information reports waiting for the AMF to notify the missing information
 	pendingAccessNetworkInfo []*PendingAccessNetworkInfo
+	// Time the UE location (UeLocation) was received, see UpdateAccessNetworkInfo
+	ueLocationReceivedAt time.Time
 
 	// Handover related
 	DLForwardingType         DLForwardingType

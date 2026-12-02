@@ -40,13 +40,16 @@ func (c *SMContext) NetLocSupported() bool {
 	return err == nil && suppFeat.GetFeature(netLocFeature)
 }
 
-// UpdateAccessNetworkInfo keeps the UE location and time zone received from the AMF current.
+// UpdateAccessNetworkInfo keeps the UE location and time zone received from the AMF current, and
+// the time the UE location is received, from which the time it was last known is derived when only
+// its age is provided (see userLocationTime).
 func (c *SMContext) UpdateAccessNetworkInfo(ueLocation *models.UserLocation, ueTimeZone string) {
 	if c.Smf_PDUSess_SmContextCreateData == nil {
 		return
 	}
 	if ueLocation != nil {
 		c.UeLocation = ueLocation
+		c.ueLocationReceivedAt = time.Now()
 	}
 	if ueTimeZone != "" {
 		c.UeTimeZone = ueTimeZone
@@ -72,19 +75,32 @@ func policyUserLocation(ueLocation *models.UserLocation) *models.UserLocation {
 	return &location
 }
 
-// userLocationTime returns the time the UE location was last known (ueLocationTimestamp), or nil
-// if not available. It is provided to the PCF in "userLocationInfoTime" (TS 29.512 clauses 4.2.4.9
-// and 4.2.5.4).
-func userLocationTime(ueLocation *models.UserLocation) *time.Time {
+// userLocationTime returns the time the UE location was last known, or nil if not available. It is
+// provided to the PCF in "userLocationInfoTime" (TS 29.512 clauses 4.2.4.9 and 4.2.5.4): the
+// ueLocationTimestamp if provided, otherwise derived from the ageOfLocationInformation (in minutes,
+// TS 29.571) of the UE location received at receivedAt (NOTE 1 of TS 29.512 clauses 4.2.4.9 and
+// 4.2.5.4). An age of 0 cannot be told apart from an absent one, so no time is derived from it.
+func userLocationTime(ueLocation *models.UserLocation, receivedAt time.Time) *time.Time {
+	var timestamp *time.Time
+	var age int32
 	switch {
 	case ueLocation == nil:
 		return nil
 	case ueLocation.NrLocation != nil:
-		return ueLocation.NrLocation.UeLocationTimestamp
+		timestamp, age = ueLocation.NrLocation.UeLocationTimestamp, ueLocation.NrLocation.AgeOfLocationInformation
 	case ueLocation.EutraLocation != nil:
-		return ueLocation.EutraLocation.UeLocationTimestamp
+		timestamp, age = ueLocation.EutraLocation.UeLocationTimestamp, ueLocation.EutraLocation.AgeOfLocationInformation
+	default:
+		return nil
 	}
-	return nil
+	if timestamp != nil {
+		return timestamp
+	}
+	if age <= 0 || receivedAt.IsZero() {
+		return nil
+	}
+	locationTime := receivedAt.Add(-time.Duration(age) * time.Minute).UTC()
+	return &locationTime
 }
 
 // PolicyUeTimeZone returns the UE time zone to provide to the PCF, or "" if not available.
@@ -149,7 +165,7 @@ func (c *SMContext) AccessNetworkInfoReport(
 			// User location not available: the serving network instead
 			report.ServingNetwork = c.PolicyServingNetwork()
 		}
-		report.UserLocationInfoTime = userLocationTime(report.UserLocationInfo)
+		report.UserLocationInfoTime = userLocationTime(report.UserLocationInfo, c.ueLocationReceivedAt)
 	}
 	if requested.TimeZone {
 		if report.UeTimeZone = c.PolicyUeTimeZone(); report.UeTimeZone == "" {
@@ -159,14 +175,14 @@ func (c *SMContext) AccessNetworkInfoReport(
 	return report, missing
 }
 
-// CompleteAccessNetworkInfoReport completes report with the UE location and time zone the AMF
-// provides, if any.
+// CompleteAccessNetworkInfoReport completes report with the UE location (received at receivedAt) and
+// time zone the AMF provides, if any.
 func CompleteAccessNetworkInfoReport(report *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
-	ueLocation *models.UserLocation, ueTimeZone string,
+	ueLocation *models.UserLocation, receivedAt time.Time, ueTimeZone string,
 ) {
 	if ueLocation != nil {
 		report.UserLocationInfo = policyUserLocation(ueLocation)
-		report.UserLocationInfoTime = userLocationTime(ueLocation)
+		report.UserLocationInfoTime = userLocationTime(ueLocation, receivedAt)
 		report.ServingNetwork = nil
 	}
 	if ueTimeZone != "" {
@@ -185,7 +201,7 @@ func (c *SMContext) SmPolicyDeleteData() models.Pcf_SMPolCtrl_SmPolicyDeleteData
 	if deleteData.UserLocationInfo = c.PolicyUserLocation(); deleteData.UserLocationInfo == nil {
 		deleteData.ServingNetwork = c.PolicyServingNetwork()
 	}
-	deleteData.UserLocationInfoTime = userLocationTime(deleteData.UserLocationInfo)
+	deleteData.UserLocationInfoTime = userLocationTime(deleteData.UserLocationInfo, c.ueLocationReceivedAt)
 	deleteData.UeTimeZone = c.PolicyUeTimeZone()
 	return deleteData
 }
@@ -228,11 +244,11 @@ func (c *SMContext) CompletePendingAccessNetworkInfo(
 	c.pendingAccessNetworkInfo = slices.DeleteFunc(c.pendingAccessNetworkInfo,
 		func(pending *PendingAccessNetworkInfo) bool {
 			if pending.Missing.Location && ueLocation != nil {
-				CompleteAccessNetworkInfoReport(pending.Report, ueLocation, "")
+				CompleteAccessNetworkInfoReport(pending.Report, ueLocation, c.ueLocationReceivedAt, "")
 				pending.Missing.Location = false
 			}
 			if pending.Missing.TimeZone && ueTimeZone != "" {
-				CompleteAccessNetworkInfoReport(pending.Report, nil, ueTimeZone)
+				CompleteAccessNetworkInfoReport(pending.Report, nil, time.Time{}, ueTimeZone)
 				pending.Missing.TimeZone = false
 			}
 			if pending.Missing.Location || pending.Missing.TimeZone {
