@@ -2,50 +2,43 @@ package util
 
 import (
 	"errors"
+	"math/big"
 	"strconv"
 	"strings"
 
 	ngapie "github.com/free5gc/ngap/ie"
-	"github.com/free5gc/smf/internal/logger"
 )
 
 func BitRateTokbps(bitrate string) (uint64, error) {
-	s := strings.Split(bitrate, " ")
-	var kbps uint64
-
-	var digit uint64
-
 	if bitrate == "" {
-		logger.UtilLog.Debugf("BitRateTokbps: bitrate is empty string, returning 0")
 		return 0, nil
 	}
-
-	if len(s) < 2 {
+	fields := strings.Fields(bitrate)
+	if len(fields) != 2 {
 		return 0, errors.New("invalid bitrate format")
 	}
-
-	if f, err := strconv.ParseFloat(s[0], 64); err != nil {
+	value, ok := new(big.Rat).SetString(fields[0])
+	if !ok || value.Sign() < 0 {
 		return 0, errors.New("invalid bitrate value")
-	} else {
-		digit = uint64(f)
 	}
-
-	switch s[1] {
+	switch fields[1] {
 	case "bps":
-		kbps = digit / 1000
+		value.Quo(value, big.NewRat(1000, 1))
 	case "Kbps":
-		kbps = digit * 1
 	case "Mbps":
-		kbps = digit * 1000
+		value.Mul(value, big.NewRat(1000, 1))
 	case "Gbps":
-		kbps = digit * 1000000
+		value.Mul(value, big.NewRat(1000000, 1))
 	case "Tbps":
-		kbps = digit * 1000000000
+		value.Mul(value, big.NewRat(1000000000, 1))
 	default:
-		logger.UtilLog.Errorf("BitRateTokbps: unknown unit: '%s' in bitrate: '%s'", s[1], bitrate)
+		return 0, errors.New("invalid bitrate unit")
 	}
-	logger.UtilLog.Debugf("BitRateTokbps: input='%s' -> digit=%d, unit='%s', result kbps=%d", bitrate, digit, s[1], kbps)
-	return kbps, nil
+	kbps := new(big.Int).Quo(value.Num(), value.Denom())
+	if !kbps.IsUint64() {
+		return 0, errors.New("bitrate exceeds uint64 range")
+	}
+	return kbps.Uint64(), nil
 }
 
 func BitRateTombps(bitrate string) uint16 {
