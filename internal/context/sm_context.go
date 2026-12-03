@@ -132,6 +132,14 @@ type SMContext struct {
 	DnnConfiguration models.Udm_SDM_DnnConfiguration
 
 	SMPolicyID string
+	// Npcf_SMPolicyControl features negotiated with the PCF
+	SmPolicySuppFeat string
+	// AN_INFO policy control request trigger provisioned by the PCF
+	AnInfoTriggerSet bool
+	// Access network information reports waiting for the AMF to notify the missing information
+	pendingAccessNetworkInfo []*PendingAccessNetworkInfo
+	// Time the UE location (UeLocation) was received, see UpdateAccessNetworkInfo
+	ueLocationReceivedAt time.Time
 
 	// Handover related
 	DLForwardingType         DLForwardingType

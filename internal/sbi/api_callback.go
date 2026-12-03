@@ -30,6 +30,14 @@ func (s *Server) getCallbackRoutes() []Route {
 			IsNotification: true,
 		},
 		{
+			Name:    "AmfEventNotification",
+			Method:  http.MethodPost,
+			Pattern: "/amf-events/:smContextRef",
+			APIFunc: s.HTTPAmfEventNotification,
+			// TS 29.518 5.3.2.4: Namf_EventExposure Notify.
+			IsNotification: true,
+		},
+		{
 			Name:    "ChargingNotification",
 			Method:  http.MethodPost,
 			Pattern: "/:notifyUri",
@@ -86,4 +94,25 @@ func (s *Server) HTTPChargingNotification(c *gin.Context) {
 	smContextRef := uriparts[1]
 
 	s.Processor().HandleChargingNotification(c, req, smContextRef)
+}
+
+// HTTPAmfEventNotification receives the notifications of the one-time AMF event subscriptions made
+// for the access network information requested by the PCF (TS 29.512 clause 4.2.4.9), when the AMF
+// could not provide it immediately.
+func (s *Server) HTTPAmfEventNotification(c *gin.Context) {
+	var notification models.Amf_EvtExpos_AmfEventNotification
+	reqBody, err := c.GetRawData()
+	if err == nil {
+		err = openapi.Deserialize(&notification, reqBody, c.ContentType())
+	}
+	if err != nil {
+		logger.PduSessLog.Warnf("AMF event notification: %v", err)
+		c.JSON(http.StatusBadRequest, models.ProblemDetails{
+			Status: http.StatusBadRequest,
+			Cause:  "MANDATORY_IE_INCORRECT",
+			Detail: err.Error(),
+		})
+		return
+	}
+	s.Processor().HandleAmfEventNotification(c, c.Params.ByName("smContextRef"), notification)
 }
