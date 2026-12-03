@@ -93,14 +93,18 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	decision := request.SmPolicyDecision
 	smContext := smf_context.GetSMContextByRef(smContextRef)
 
-	if smContext == nil {
-		logger.PduSessLog.Errorf("SMContext[%s] not found", smContextRef)
+	if smContext == nil || decision == nil {
+		logger.PduSessLog.Warnf("Invalid SM policy update for SMContext[%s]", smContextRef)
 		c.Status(http.StatusBadRequest)
 		return
 	}
 
-	smContext.SMLock.Lock()
-	defer smContext.SMLock.Unlock()
+	unlock, status := p.lockPolicyUpdate(c.Request, smContext, decision)
+	if unlock == nil {
+		c.Status(status)
+		return
+	}
+	defer unlock()
 
 	// PCC rules provided by the PCF on its own initiative: their reports are bounded afresh.
 	if decision != nil {
@@ -150,13 +154,7 @@ func (p *Processor) enforceSmPolicyDecision(
 		return err
 	}
 
-	smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
-
-	p.ActivateUPFSession(smContext, nil)
-
-	smContext.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
-
-	smContext.PostRemoveDataPath()
+	p.applyPolicyUpdateToUPF(smContext, decision)
 
 	p.reportAccessNetworkInfo(smContext, decision)
 	return nil

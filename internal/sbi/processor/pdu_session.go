@@ -579,6 +579,9 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			smContext.StopT3591()
 		case *message.PDUSessModRej:
 			smContext.StopT3591()
+			if m.PTI == 0 {
+				p.finishPolicyAllocation(smContext, true)
+			}
 		}
 	}
 
@@ -1097,6 +1100,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		smContext.SetState(smf_context.ModificationPending)
 		response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "Handover"}
 	}
+
+	p.completePolicyAllocationFromN2(smContext, smContextUpdateData.N2SmInfoType)
 
 	switch smContextUpdateData.HoState {
 	case models.Smf_PDUSess_HoState_PREPARING:
