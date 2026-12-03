@@ -220,24 +220,33 @@ func TestPolicyBatchPCFResponseReport(t *testing.T) {
 			var failures *smf_context.PccRuleError
 			require.ErrorAs(t, applyErr, &failures)
 			require.True(t, failures.Partial)
-			// Exercise the upstream asynchronous report path used by create/update callers.
-			p.reportApplyPccRulesFailure(sm, applyErr)
+			if corrective {
+				// Exercise the upstream asynchronous report/correction path.
+				p.reportApplyPccRulesFailure(sm, applyErr)
+			} else {
+				// Wait for the empty response before closing its HTTP/2 server.
+				_, err = c.SendSMPolicyAssociationUpdateByRuleReports(
+					&sm.SelectedPCFProfile, sm.SMPolicyID, failures.RuleReports)
+				require.NoError(t, err)
+			}
 			select {
 			case report := <-received:
 				assertPolicyBatchReport(t, report.RuleReports)
 			case <-time.After(time.Second):
 				t.Fatal("missing PCF rule report")
 			}
-			require.Contains(t, sm.PCCRules, "good")
-			require.NotEmpty(t, sm.PCCRules["good"].Datapath.GetChargingUrr(sm))
 			if corrective {
 				require.Eventually(t, func() bool {
 					sm.SMLock.Lock()
 					defer sm.SMLock.Unlock()
 					return sm.PCCRules["bad"] != nil
 				}, time.Second, time.Millisecond, "corrective PCF policy was not enforced")
-				sm.SMLock.Lock()
-				defer sm.SMLock.Unlock()
+			}
+			sm.SMLock.Lock()
+			defer sm.SMLock.Unlock()
+			require.Contains(t, sm.PCCRules, "good")
+			require.NotEmpty(t, sm.PCCRules["good"].Datapath.GetChargingUrr(sm))
+			if corrective {
 				require.Contains(t, sm.PCCRules, "bad")
 				require.NotEmpty(t, sm.PCCRules["bad"].FlowInfos)
 			} else {
