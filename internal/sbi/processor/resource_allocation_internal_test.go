@@ -24,11 +24,16 @@ import (
 func TestPCFInitiatedAllocationReport(t *testing.T) {
 	const id = "PccRuleId-2"
 	for _, tc := range []struct {
-		name       string
-		pfcpCause  uint8
-		ranAccepts bool
+		name          string
+		pfcpCause     uint8
+		ranAccepts    bool
+		updateSession bool
 	}{
 		{name: "RAN accepts the new QFI", pfcpCause: ie.CauseRequestAccepted, ranAccepts: true},
+		{
+			name: "PCF updates the session after success", pfcpCause: ie.CauseRequestAccepted,
+			ranAccepts: true, updateSession: true,
+		},
 		{name: "RAN rejects the new QFI", pfcpCause: ie.CauseRequestAccepted},
 		{name: "UPF rejects the allocation", pfcpCause: ie.CauseRequestRejected},
 	} {
@@ -37,6 +42,8 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 			p, sm := newUEQosModTestSession(t, client)
 			sm.UpCnxState = models.Smf_PDUSess_UpCnxState_ACTIVATED
 
+			updatedSession := *sm.SessionRules[ueQosModTestRule].Pcf_SMPolCtrl_SessionRule
+			updatedSession.AuthSessAmbr = &models.Ambr{Uplink: "7000 Kbps", Downlink: "8000 Kbps"}
 			reports := make(chan models.Pcf_SMPolCtrl_SmPolicyUpdateContextData, 2)
 			pcf := newQoSAllocationTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, http.MethodPost, r.Method)
@@ -44,6 +51,13 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 				var report models.Pcf_SMPolCtrl_SmPolicyUpdateContextData
 				assert.NoError(t, json.NewDecoder(r.Body).Decode(&report))
 				reports <- report
+				if tc.updateSession {
+					w.Header().Set("Content-Type", "application/json")
+					assert.NoError(t, json.NewEncoder(w).Encode(models.Pcf_SMPolCtrl_SmPolicyDecision{
+						SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{ueQosModTestRule: &updatedSession},
+					}))
+					return
+				}
 				w.WriteHeader(http.StatusNoContent)
 			})
 			addr := pcf.Listener.Addr().(*net.TCPAddr)
@@ -164,6 +178,14 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 				t.Fatal("PCF did not receive a successful allocation report")
 			}
 			require.NotZero(t, sm.PCCRuleIDToQoSRuleID[id])
+			if tc.updateSession {
+				require.Eventually(t, func() bool {
+					sm.SMLock.Lock()
+					defer sm.SMLock.Unlock()
+					return sm.SelectedSessionRule().AuthSessAmbr.Uplink == "7000 Kbps" &&
+						sm.SelectedSessionRule().AuthSessAmbr.Downlink == "8000 Kbps"
+				}, time.Second, time.Millisecond, "PCF policy response after allocation was discarded")
+			}
 		})
 	}
 }

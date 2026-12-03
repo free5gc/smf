@@ -380,12 +380,15 @@ func (p *Processor) finishPolicyAllocation(sm *smf_context.SMContext, rollback b
 	}
 	slices.Sort(confirmed)
 
-	policyID, profile, log := sm.SMPolicyID, sm.SelectedPCFProfile, sm.Log
+	policyID, profile, log, ref := sm.SMPolicyID, sm.SelectedPCFProfile, sm.Log, sm.Ref
 	if policyID != "" {
 		go func() {
-			if err := p.Consumer().ReportSuccessfulResourceAllocation(policyID, &profile, confirmed); err != nil {
+			decision, err := p.Consumer().ReportSuccessfulResourceAllocation(policyID, &profile, confirmed)
+			if err != nil {
 				log.Warnf("Report successful resource allocation: %v", err)
+				return
 			}
+			p.enforceSmPolicyUpdateResponse(ref, decision)
 		}()
 	}
 }

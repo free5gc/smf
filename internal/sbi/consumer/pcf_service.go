@@ -207,8 +207,8 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByUERequestModification(
 
 func (s *npcfService) ReportSuccessfulResourceAllocation(
 	policyID string, profile *models.Nrf_NFDisc_NFProfile, ruleIDs []string,
-) error {
-	_, err := s.updateSMPolicyAssociation(policyID, profile, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
+	return s.updateSMPolicyAssociation(policyID, profile, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
 		RepPolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
 			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO,
 		},
@@ -217,7 +217,6 @@ func (s *npcfService) ReportSuccessfulResourceAllocation(
 			RuleStatus: models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
 		}},
 	})
-	return err
 }
 
 func (s *npcfService) updateSMPolicyAssociation(
