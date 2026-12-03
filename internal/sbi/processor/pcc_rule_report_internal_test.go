@@ -638,15 +638,15 @@ func capturePccRulesState(sm *smf_context.SMContext) pccRulesState {
 	return state
 }
 
-// A decision modifying an installed PCC rule and adding a PCC rule that fails leaves the SM
-// context unchanged, whatever the order the PCC rules are processed in: the modified PCC rule
-// keeps its previous definition, as reported (TS 29.512 clauses 4.2.3.16 and 4.2.4.15).
+// Allocation failures preserve installed rules regardless of map order. Classifier failures
+// instead allow independent valid modifications (TS 29.512 V17.11.0 clause 4.2.3.16).
 func TestApplyPccRulesFailureLeavesInstalledRulesUnchanged(t *testing.T) {
 	failing := map[string]struct {
 		rule     *models.Pcf_SMPolCtrl_PccRule
 		trafCont map[string]*models.Pcf_SMPolCtrl_TrafficControlData
 		qos      map[string]*models.Pcf_SMPolCtrl_QosData
 		code     models.Pcf_SMPolCtrl_FailureCode
+		partial  bool
 	}{
 		// found before anything is changed
 		"unknown QoS data": {
@@ -659,8 +659,9 @@ func TestApplyPccRulesFailureLeavesInstalledRulesUnchanged(t *testing.T) {
 			code: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
 		},
 		"application without PFD": {
-			rule: &models.Pcf_SMPolCtrl_PccRule{PccRuleId: "PccRuleId-3", Precedence: 101, AppId: "app-unknown"},
-			code: models.Pcf_SMPolCtrl_FailureCode_APP_ID_ERR,
+			rule:    &models.Pcf_SMPolCtrl_PccRule{PccRuleId: "PccRuleId-3", Precedence: 101, AppId: "app-unknown"},
+			code:    models.Pcf_SMPolCtrl_FailureCode_APP_ID_ERR,
+			partial: true,
 		},
 		// found while its data path is created, after the other PCC rule may have been modified
 		"no user plane path": {
@@ -708,24 +709,33 @@ func TestApplyPccRulesFailureLeavesInstalledRulesUnchanged(t *testing.T) {
 
 				var ruleErr *smf_context.PccRuleError
 				require.ErrorAs(t, err, &ruleErr)
-				require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{
+				expectedReports := []models.Pcf_SMPolCtrl_RuleReport{
 					{
 						PccRuleIds:  []string{"PccRuleId-3"},
 						RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
 						FailureCode: failure.code,
 					},
-					{
+				}
+				if !failure.partial {
+					expectedReports = append(expectedReports, models.Pcf_SMPolCtrl_RuleReport{
 						PccRuleIds:  []string{ruleReportTestPccRule},
 						RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
 						FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
-					},
-				}, ruleErr.RuleReports)
-				require.Equal(t, before, capturePccRulesState(sm), "the SM context is unchanged")
-				require.Equal(t, int32(9), sm.AdditionalQosFlows[2].QoSProfile.Var5qi)
+					})
+				}
+				require.Equal(t, expectedReports, ruleErr.RuleReports)
+				require.Equal(t, failure.partial, ruleErr.Partial)
+				require.NotContains(t, sm.PCCRules, "PccRuleId-3")
+				if failure.partial {
+					require.Equal(t, installed, *sm.PCCRules[ruleReportTestPccRule].Pcf_SMPolCtrl_PccRule)
+				} else {
+					require.Equal(t, before, capturePccRulesState(sm), "the SM context is unchanged")
+					require.Equal(t, int32(9), sm.AdditionalQosFlows[2].QoSProfile.Var5qi)
 
-				// Without the failing PCC rule, the modification is enforced.
-				delete(decision.PccRules, "PccRuleId-3")
-				require.NoError(t, sm.ApplyPccRules(decision))
+					// Without the failing PCC rule, the modification is enforced.
+					delete(decision.PccRules, "PccRuleId-3")
+					require.NoError(t, sm.ApplyPccRules(decision))
+				}
 				require.Equal(t, smf_context.QoSFlowToBeModify, sm.AdditionalQosFlows[2].State)
 				require.Equal(t, int32(8), sm.AdditionalQosFlows[2].QoSProfile.Var5qi)
 				require.Len(t, sm.DataPathToBeRemoved, 1, "the previous data path is retired")

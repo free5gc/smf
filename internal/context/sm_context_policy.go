@@ -84,11 +84,10 @@ func (c *SMContext) RemoveQosFlow(qfi uint8) {
 	delete(c.AdditionalQosFlows, qfi)
 }
 
-// ApplyPccRules enforces the PCC rules of decision all together: if one of them fails, none is
-// enforced and the SM context is left as it was, so that the PCC rules installed before keep their
-// previous definition (TS 29.512 clauses 4.2.3.16 and 4.2.4.15). The failure is returned as a
-// *PccRuleError. The PCC rules and QoS data that decision removes are removed in any case: the
-// removal of a PCC rule shall never fail.
+// ApplyPccRules validates classifiers independently and preserves failed active rules while
+// enforcing valid siblings (TS 29.512 V17.11.0 clauses 4.2.3.16 and 4.2.4.15). Later allocation
+// failures still roll back the accepted batch. PccRuleError.Partial distinguishes these results.
+// Rule removals are enforced in any case, since removal shall never fail.
 func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) error {
 	if decision == nil {
 		return fmt.Errorf("SmPolicyDecision is nil")
@@ -98,11 +97,31 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	// Level 0: removals - enforced first and never undone
 	// ==========================================================
 	c.removePccRulesAndQosData(decision)
+	// Validate before changing paths or QFIs. A removal is accepted even when
+	// another classifier fails (TS 29.512 V17.11.0 clause 4.2.3.16).
+	candidates, rejected, reports := c.validatePCCClassifiers(decision)
+	if len(rejected) != 0 && !reports.Partial {
+		return reports
+	}
 
 	finalPccRules := make(map[string]*PCCRule)
 	finalTcDatas := make(map[string]*TrafficControlData)
 	finalQosDatas := make(map[string]*models.Pcf_SMPolCtrl_QosData)
 	finalChgDatas := make(map[string]*models.Pcf_SMPolCtrl_ChargingData)
+	for id := range rejected {
+		if old := c.PCCRules[id]; old != nil {
+			finalPccRules[id] = old
+			if ref := old.RefTcDataID(); ref != "" {
+				finalTcDatas[ref] = c.TrafficControlDatas[ref]
+			}
+			if ref := old.RefQosDataID(); ref != "" {
+				finalQosDatas[ref] = c.QosDatas[ref]
+			}
+			if ref := old.RefChgDataID(); ref != "" {
+				finalChgDatas[ref] = c.ChargingData[ref]
+			}
+		}
+	}
 
 	// Every change made before the decision is known to be enforceable is recorded, so that it can
 	// be undone.
@@ -113,21 +132,30 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	// the SM context is restored.
 	fail := func(id string, code models.Pcf_SMPolCtrl_FailureCode, err error) error {
 		undo.rollback()
-		return c.newPccRuleError(decision, modifiedRules, id, ruleFailure{code: code, err: err})
+		failure := c.newPccRuleError(decision, modifiedRules, id, ruleFailure{code: code, err: err})
+		// Preserve classifier reasons if a valid sibling later fails allocation;
+		// that later error rejects the accepted batch rather than reporting partial success.
+		var remaining []models.Pcf_SMPolCtrl_RuleReport
+		for _, report := range failure.RuleReports {
+			ids := report.PccRuleIds[:0]
+			for _, ruleID := range report.PccRuleIds {
+				if !rejected[ruleID] {
+					ids = append(ids, ruleID)
+				}
+			}
+			if len(ids) != 0 {
+				report.PccRuleIds = ids
+				remaining = append(remaining, report)
+			}
+		}
+		failure.RuleReports = remaining
+		failure.RuleReports = append(failure.RuleReports, reports.RuleReports...)
+		return failure
 	}
 
 	// ==========================================================
 	// Level 1: validation - every failure that can be found before changing anything
 	// ==========================================================
-
-	// Validate all explicit classifiers before retiring any working paths.
-	for id, rule := range decision.PccRules {
-		if rule != nil && len(rule.FlowInfos) != 0 {
-			if _, _, err := directionalSDFFilters(rule.FlowInfos); err != nil {
-				return fail(id, models.Pcf_SMPolCtrl_FailureCode_INCOR_FLOW_INFO, err)
-			}
-		}
-	}
 
 	pduRulesToProcess := make(map[string]*PCCRule)
 	flowRulesToProcess := make(map[string]*PCCRule)
@@ -149,10 +177,13 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 
 	// 1.1 New or modified PCC rules provisioned in decision
 	for id, pccModel := range decision.PccRules {
+		if rejected[id] {
+			continue
+		}
 		if pccModel == nil {
 			continue // removed in Level 0
 		}
-		if err := queueRule(id, NewPCCRule(pccModel)); err != nil {
+		if err := queueRule(id, candidates[id]); err != nil {
 			return err
 		}
 	}
@@ -299,7 +330,13 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	c.TrafficControlDatas = finalTcDatas
 	c.QosDatas = finalQosDatas
 	c.ChargingData = finalChgDatas
-	return c.refreshULCLQoSBindings()
+	if err := c.refreshULCLQoSBindings(); err != nil {
+		return err
+	}
+	if len(reports.RuleReports) != 0 {
+		return reports
+	}
+	return nil
 }
 
 func (c *SMContext) ApplyDcPccRulesOnDcTunnel() error {

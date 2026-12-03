@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -110,12 +111,21 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	}
 	if err := p.enforceSmPolicyDecision(smContext, decision); err != nil {
 		smContext.Log.Errorf("SMPolicyUpdateNotify err: %+v", err)
+		var failures *smf_context.PccRuleError
+		if errors.As(err, &failures) && failures.Partial {
+			// TS 29.512 V17.11.0 clauses 4.2.3.2/4.2.3.16 and table
+			// 5.5.2.2-2: report only rejected classifiers in a partial-success array.
+			c.JSON(http.StatusOK, []models.Pcf_SMPolCtrl_PartialSuccessReport{{
+				FailureCause: models.Pcf_SMPolCtrl_FailureCause_PCC_RULE_EVENT,
+				RuleReports:  failures.RuleReports,
+			}})
+			return
+		}
 		// TODO: Response data type -
 		// [200 OK] UeCampingRep
 		// [200 OK] array(PartialSuccessReport)
-		// The SMF enforces the PCC rules of a decision all together, so that none is installed:
-		// all of them are reported in an ErrorReport (subclause 4.2.3.2 in TS29512). Installing
-		// the other PCC rules with a PartialSuccessReport is not supported.
+		// Allocation errors still roll back the accepted batch; wholly rejected
+		// decisions use ErrorReport (TS 29.512 V17.11.0 clause 4.2.3.2).
 		if errorReport := pccRuleErrorReport(err); errorReport != nil {
 			c.JSON(http.StatusBadRequest, errorReport)
 			return
@@ -138,17 +148,38 @@ func (p *Processor) enforceSmPolicyDecision(
 	// Wait till the state becomes Active again
 	// TODO: implement waiting in concurrent architecture
 
+	previousState := smContext.State()
 	smContext.SetState(smf_context.ModificationPending)
+	defer smContext.SetState(previousState)
 	smContext.RecordSmPolicyDecision(decision)
+	// TS 29.512 V17.11.0 clause 4.2.6.1 note 4: a 400 rejects
+	// session data too. Stage mutable wrappers until the decision is accepted.
+	oldSessionRules, oldSelected := smContext.SessionRules, smContext.SelectedSessionRuleID
+	smContext.SessionRules = make(map[string]*smf_context.SessionRule, len(oldSessionRules))
+	for id, rule := range oldSessionRules {
+		copyRule := *rule
+		smContext.SessionRules[id] = &copyRule
+	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			smContext.SessionRules, smContext.SelectedSessionRuleID = oldSessionRules, oldSelected
+		}
+	}()
 
 	// Update SessionRule from decision
 	if err := smContext.ApplySessionRules(decision); err != nil {
 		return err
 	}
 
-	if err := smContext.ApplyPccRules(decision); err != nil {
-		return err
+	applyErr := smContext.ApplyPccRules(decision)
+	if applyErr != nil {
+		var failures *smf_context.PccRuleError
+		if !errors.As(applyErr, &failures) || !failures.Partial {
+			return applyErr
+		}
 	}
+	accepted = true
 
 	smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
@@ -159,7 +190,7 @@ func (p *Processor) enforceSmPolicyDecision(
 	smContext.PostRemoveDataPath()
 
 	p.reportAccessNetworkInfo(smContext, decision)
-	return nil
+	return applyErr
 }
 
 // reportAccessNetworkInfo reports the access network information requested in an SM policy

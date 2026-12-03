@@ -12,7 +12,9 @@ import (
 // an SM policy decision. RuleReports identifies the affected PCC rules for the PCF.
 type PccRuleError struct {
 	RuleReports []models.Pcf_SMPolCtrl_RuleReport
-	err         error
+	// Partial means valid siblings were enforced (TS 29.512 V17.11.0 clause 4.2.3.16).
+	Partial bool
+	err     error
 }
 
 func (e *PccRuleError) Error() string { return e.err.Error() }
@@ -32,9 +34,8 @@ type ruleFailure struct {
 }
 
 // newPccRuleError reports the PCC rules of decision that are not enforced because the PCC rule
-// failedID failed with failure. The SMF enforces the PCC rules of a decision all together (an
-// implementation limitation: partial enforcement is not supported), and leaves the SM context as
-// it was, so that the other PCC rules provisioned in decision, and the PCC rules installed before
+// failedID failed with failure. Later allocation failures roll back the accepted batch and leave
+// the SM context as it was, so that the other PCC rules provisioned in decision, and the PCC rules installed before
 // that decision modifies through the data they refer to (modified), are not enforced either. A
 // PCC rule that was installed before keeps its previous definition (ruleStatus ACTIVE); a new PCC
 // rule is not installed (ruleStatus INACTIVE).
