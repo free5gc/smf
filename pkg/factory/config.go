@@ -111,8 +111,40 @@ type Configuration struct {
 	T3592                *TimerValue          `yaml:"t3592" valid:"required"`
 	NwInstFqdnEncoding   bool                 `yaml:"nwInstFqdnEncoding" valid:"type(bool),optional"`
 	RequestedUnit        uint64               `yaml:"requestedUnit,omitempty" valid:"optional"`
+	Charging             *Charging            `yaml:"charging,omitempty" valid:"optional"`
 	// Fallback NRF (not PFCP) heartbeat interval in seconds, 1..3600; the NRF-assigned value wins.
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
+}
+
+// Charging configures converged charging (Nchf) retries.
+type Charging struct {
+	// RetryBudget is how long a failed Charging Data Update/Release keeps being
+	// retransmitted with the same invocation sequence number (TS 32.290 5.5.2)
+	// before the SMF gives up on it and continues with a new sequence.
+	// It MUST be larger than the CHF chargingRetryRetention (free5gc CHF default
+	// 60s): while that retention runs, the CHF only accepts the same invocation
+	// and answers every new sequence with 503. Write it with a unit, e.g. "70s".
+	// Default: 70s.
+	RetryBudget *time.Duration `yaml:"retryBudget,omitempty" valid:"optional"`
+}
+
+const (
+	DefaultChargingRetryBudget = 70 * time.Second
+	// The CHF rejects a retention below 10s; keep a margin above it.
+	MinChargingRetryBudget = 15 * time.Second
+	MaxChargingRetryBudget = 15 * time.Minute
+)
+
+func (c *Charging) validate() error {
+	if c == nil || c.RetryBudget == nil {
+		return nil
+	}
+	if budget := *c.RetryBudget; budget < MinChargingRetryBudget || budget > MaxChargingRetryBudget {
+		return fmt.Errorf("charging.retryBudget %s must be between %s and %s and larger than the CHF "+
+			"chargingRetryRetention; write it with a unit, e.g. \"70s\"",
+			budget, MinChargingRetryBudget, MaxChargingRetryBudget)
+	}
+	return nil
 }
 
 type Logger struct {
@@ -195,6 +227,10 @@ func (c *Configuration) validate() (bool, error) {
 		if result, err := t3592.validate(); err != nil {
 			return result, err
 		}
+	}
+
+	if err := c.Charging.validate(); err != nil {
+		return false, err
 	}
 
 	result, err := govalidator.ValidateStruct(c)
@@ -1070,6 +1106,20 @@ func (c *Config) GetCertKeyPath() string {
 	c.RLock()
 	defer c.RUnlock()
 	return c.Configuration.Sbi.Tls.Key
+}
+
+// GetChargingRetryBudget returns how long a charging request is retransmitted
+// with its original invocation sequence. See Charging.RetryBudget.
+func (c *Config) GetChargingRetryBudget() time.Duration {
+	if c == nil {
+		return DefaultChargingRetryBudget
+	}
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration == nil || c.Configuration.Charging == nil || c.Configuration.Charging.RetryBudget == nil {
+		return DefaultChargingRetryBudget
+	}
+	return *c.Configuration.Charging.RetryBudget
 }
 
 // GetIdleTimeout returns the HTTP server idle timeout. Omitted values preserve

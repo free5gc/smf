@@ -64,6 +64,7 @@ func newRelCompleteTestEnv(t *testing.T) *relCompleteTestEnv {
 	sm.SetState(smf_context.Active)
 
 	e := &relCompleteTestEnv{p: newEventExposureProcessor(t), sm: sm}
+	startChargingWorker(t, e.p)
 	e.p.SetActivePFCPClient(&fakeActivePFCPClient{deleteCtx: func(
 		_ context.Context, request *pfcpMessage.SessionDeletionRequest, _ *net.UDPAddr, localSEID uint64,
 	) (*pfcpMessage.SessionDeletionResponse, error) {
@@ -177,4 +178,14 @@ func TestReleaseCompleteCompletesRelease(t *testing.T) {
 			require.Zero(t, e.deletions.Load())
 		})
 	}
+}
+
+// startChargingWorker runs the background charging/cleanup worker, which owns
+// SM context removal once the UE/AMF release handshake has finished.
+func startChargingWorker(t *testing.T, p *Processor) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); p.RunChargingRetries(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
 }
