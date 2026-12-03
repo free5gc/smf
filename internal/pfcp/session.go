@@ -2,12 +2,24 @@ package pfcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
+
+	smf_context "github.com/free5gc/smf/internal/context"
 )
+
+// TS 29.244 V17.10.0, 6.4: distinguish local non-delivery from an operation
+// whose response was lost or unusable, leaving original-packet retry to PFCP.
+func unknownSessionOutcome(err error) error {
+	if errors.Is(err, smf_context.ErrPFCPRequestNotSent) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", smf_context.ErrPFCPOutcomeUnknown, err)
+}
 
 // SendSessionEstablishmentRequest sends one already-built concrete go-pfcp
 // request through the server-owned transaction layer. A rejected response is a
@@ -34,46 +46,46 @@ func (s *PfcpServer) SendSessionEstablishmentRequest(
 
 	received, err := s.sendRequest(ctx, request, addr)
 	if err != nil {
-		return nil, fmt.Errorf("PFCP Session Establishment Request to %v: %w", addr, err)
+		return nil, unknownSessionOutcome(fmt.Errorf("PFCP Session Establishment Request to %v: %w", addr, err))
 	}
 	response, ok := received.(*message.SessionEstablishmentResponse)
 	if !ok {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"received unexpected response %T for PFCP Session Establishment Request", received,
-		)
+		))
 	}
 	if response.SEID() != localSEID {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"PFCP Session Establishment Response from %v has SEID %d, want %d",
 			addr, response.SEID(), localSEID,
-		)
+		))
 	}
 	if response.NodeID == nil || response.Cause == nil {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"PFCP Session Establishment Response from %v is missing mandatory IE(s)", addr,
-		)
+		))
 	}
 	if _, err = nodeIDFromIE(response.NodeID); err != nil {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"decode PFCP Session Establishment Response Node ID from %v: %w", addr, err,
-		)
+		))
 	}
 	cause, err := response.Cause.Cause()
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"decode PFCP Session Establishment Response Cause from %v: %w", addr, err,
-		)
+		))
 	}
 	if cause == ie.CauseRequestAccepted {
 		if response.UPFSEID == nil {
-			return nil, fmt.Errorf(
+			return nil, unknownSessionOutcome(fmt.Errorf(
 				"accepted PFCP Session Establishment Response from %v is missing UP F-SEID", addr,
-			)
+			))
 		}
 		if _, err = response.UPFSEID.FSEID(); err != nil {
-			return nil, fmt.Errorf(
+			return nil, unknownSessionOutcome(fmt.Errorf(
 				"decode PFCP Session Establishment Response UP F-SEID from %v: %w", addr, err,
-			)
+			))
 		}
 	}
 	return response, nil
@@ -106,29 +118,29 @@ func (s *PfcpServer) SendSessionModificationRequest(
 
 	received, err := s.sendRequest(ctx, request, addr)
 	if err != nil {
-		return nil, fmt.Errorf("PFCP Session Modification Request to %v: %w", addr, err)
+		return nil, unknownSessionOutcome(fmt.Errorf("PFCP Session Modification Request to %v: %w", addr, err))
 	}
 	response, ok := received.(*message.SessionModificationResponse)
 	if !ok {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"received unexpected response %T for PFCP Session Modification Request", received,
-		)
+		))
 	}
 	if response.SEID() != localSEID {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"PFCP Session Modification Response from %v has SEID %d, want %d",
 			addr, response.SEID(), localSEID,
-		)
+		))
 	}
 	if response.Cause == nil {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"PFCP Session Modification Response from %v is missing Cause", addr,
-		)
+		))
 	}
 	if _, err = response.Cause.Cause(); err != nil {
-		return nil, fmt.Errorf(
+		return nil, unknownSessionOutcome(fmt.Errorf(
 			"decode PFCP Session Modification Response Cause from %v: %w", addr, err,
-		)
+		))
 	}
 	return response, nil
 }

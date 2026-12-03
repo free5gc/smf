@@ -390,7 +390,8 @@ func (p *Processor) deliverChargingTarget(
 	for _, rule := range live {
 		sm.SetUrrState(target.upfID, rule.URRID, smf_context.RULE_UPDATE)
 	}
-	request, err := pfcp_message.BuildSessionModificationRequest(ip.String(), target.upfID, sm, nil, nil, nil, nil, live)
+	request, changes, err := pfcp_message.PrepareSessionModificationRequest(
+		ip.String(), target.upfID, sm, nil, nil, nil, nil, live)
 	if err != nil {
 		return err
 	}
@@ -408,18 +409,27 @@ func (p *Processor) deliverChargingTarget(
 	reply, err := client.SendSessionModificationRequest(
 		requestCtx, request, &net.UDPAddr{IP: ip, Port: pfcpPeerPort}, target.localSEID)
 	if err != nil {
+		if uncertainSessionError(err) {
+			target.uncertain = uncertainPFCPResult(sm.PFCPContext[ip.String()], err)
+		}
 		target.uncertain = fmt.Errorf("%w: %w", target.uncertain, err)
 		return target.uncertain
 	}
 	if reply == nil || reply.Cause == nil || reply.SEID() != target.localSEID || reply.Sequence() != request.Sequence() {
+		target.uncertain = uncertainPFCPResult(sm.PFCPContext[ip.String()], target.uncertain)
 		return target.uncertain
 	}
 	cause, causeErr := reply.Cause.Cause()
 	if causeErr != nil || cause != ie.CauseRequestAccepted {
+		if causeErr != nil || cause < 64 {
+			target.uncertain = uncertainPFCPResult(sm.PFCPContext[ip.String()], target.uncertain)
+		}
 		target.uncertain = fmt.Errorf("quota UPF %s returned cause=%d err=%v; confirmation required",
 			target.upfID, cause, causeErr)
 		return target.uncertain
 	}
+	// TS 29.244 V17.10.0, 6.3.3.2: settle only this accepted request.
+	changes.Commit()
 	target.done = true
 	target.uncertain = nil
 	if len(reply.UsageReport) != 0 {

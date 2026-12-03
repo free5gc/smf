@@ -113,7 +113,7 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 	}
 	smContext.RegisterUrr(upfUUID, urr)
 
-	request, err := pfcp_message.BuildSessionEstablishmentRequest(
+	request, changes, err := pfcp_message.PrepareSessionEstablishmentRequest(
 		*testNodeID,
 		upfIP,
 		upfUUID,
@@ -267,6 +267,14 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 			"Downlink Data Notification Delay must be omitted from N4 Create BAR")
 	}
 
+	// Preparing the request must not consume operations before acceptance.
+	for _, state := range []context.RuleState{
+		pdr.State, far.State, bar.State, qer.State,
+		smContext.GetUrrState(upfUUID, urr.URRID),
+	} {
+		require.Equal(t, context.RULE_INITIAL, state)
+	}
+	changes.Commit()
 	require.Equal(t, context.RULE_CREATE, pdr.State)
 	require.Equal(t, context.RULE_CREATE, far.State)
 	require.Equal(t, context.RULE_CREATE, bar.State)

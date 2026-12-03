@@ -23,28 +23,51 @@ func BuildSessionModificationRequest(
 	qerList []*context.QER,
 	urrList []*context.URR,
 ) (*goPfcpMessage.SessionModificationRequest, error) {
+	request, _, err := PrepareSessionModificationRequest(
+		upN4Addr, upfUUID, smContext, pdrList, farList, barList, qerList, urrList,
+	)
+	return request, err
+}
+
+// PrepareSessionModificationRequest returns a request and the rule changes to
+// commit only after its response has been validated. Callers serialize work
+// for this SM context until the prepared changes are settled.
+func PrepareSessionModificationRequest(
+	upN4Addr string,
+	upfUUID string,
+	smContext *context.SMContext,
+	pdrList []*context.PDR,
+	farList []*context.FAR,
+	barList []*context.BAR,
+	qerList []*context.QER,
+	urrList []*context.URR,
+) (*goPfcpMessage.SessionModificationRequest, *RuleChanges, error) {
+	changes := &RuleChanges{}
 	if smContext == nil {
-		return nil, fmt.Errorf("build PFCP Session Modification Request: nil SM context")
+		return nil, nil, fmt.Errorf("build PFCP Session Modification Request: nil SM context")
 	}
 	sessionContext := smContext.PFCPContext[upN4Addr]
 	if sessionContext == nil {
-		return nil, fmt.Errorf("build PFCP Session Modification Request: missing PFCP context for UPF %s", upN4Addr)
+		return nil, nil, fmt.Errorf("build PFCP Session Modification Request: missing PFCP context for UPF %s", upN4Addr)
+	}
+	if sessionContext.RuleStateError != nil {
+		return nil, nil, sessionContext.RuleStateError
 	}
 	if sessionContext.LocalSEID == 0 || sessionContext.RemoteSEID == 0 {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"build PFCP Session Modification Request: invalid SEIDs for UPF %s (local=%d remote=%d)",
 			upN4Addr, sessionContext.LocalSEID, sessionContext.RemoteSEID,
 		)
 	}
 	cpAddress := context.GetSelf().ExternalIP()
 	if cpAddress == nil {
-		return nil, fmt.Errorf("SMF PFCP external address is not configured")
+		return nil, nil, fmt.Errorf("SMF PFCP external address is not configured")
 	}
 	var cpIPv4, cpIPv6 net.IP
 	if cpIPv4 = cpAddress.To4(); cpIPv4 == nil {
 		cpIPv6 = cpAddress.To16()
 		if cpIPv6 == nil {
-			return nil, fmt.Errorf("SMF PFCP external address %q is invalid", cpAddress)
+			return nil, nil, fmt.Errorf("SMF PFCP external address %q is invalid", cpAddress)
 		}
 	}
 
@@ -52,20 +75,25 @@ func BuildSessionModificationRequest(
 	retiredQERs := unreferencedRetiringQERs(sessionContext.PDRs, pdrList)
 	createTrafficEndpoints, buildErr := newCreateTrafficEndpointIEs(sessionContext, pdrList)
 	if buildErr != nil {
-		return nil, fmt.Errorf("build Create Traffic Endpoint: %w", buildErr)
+		return nil, nil, fmt.Errorf("build Create Traffic Endpoint: %w", buildErr)
 	}
 	ies = append(ies, createTrafficEndpoints...)
 
-	// TODO(go-pfcp migration): This builder still commits RULE_CREATE before a
-	// validated accepted response. Replace it with a prepared change set and
-	// explicit unknown-outcome handling for transaction timeout.
+	// TS 29.244 V17.10.0, 6.3.3.2-3: the peer applies the changes only on
+	// acceptance. Preparing IEs must leave the pending operations intact.
+	seenPDRs := make(map[uint16]bool)
 	for index, pdr := range pdrList {
 		if pdr == nil {
-			return nil, fmt.Errorf("build Session Modification PDR at index %d: nil PDR", index)
+			return nil, nil, fmt.Errorf("build Session Modification PDR at index %d: nil PDR", index)
 		}
 		if pdr.Disabled {
 			continue
 		}
+
+		if seenPDRs[pdr.PDRID] {
+			continue
+		}
+		seenPDRs[pdr.PDRID] = true
 
 		var ruleIE *ie.IE
 		var err error
@@ -77,20 +105,30 @@ func BuildSessionModificationRequest(
 			ruleIE, err = newUpdatePDRIE(pdr)
 		case context.RULE_REMOVE:
 			ruleIE = ie.NewRemovePDR(ie.NewPDRID(pdr.PDRID))
+		case context.RULE_CREATE:
+			continue
+		default:
+			return nil, nil, fmt.Errorf("build Session Modification PDR %d: unsupported state %d", pdr.PDRID, pdr.State)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("build Session Modification PDR %d: %w", pdr.PDRID, err)
+			return nil, nil, fmt.Errorf("build Session Modification PDR %d: %w", pdr.PDRID, err)
 		}
 		if ruleIE != nil {
 			ies = append(ies, ruleIE)
 		}
-		pdr.State = context.RULE_CREATE
+		changes.add(&pdr.State, context.RULE_CREATE)
 	}
 
+	seenFARs := make(map[uint32]bool)
 	for index, far := range farList {
 		if far == nil {
-			return nil, fmt.Errorf("build Session Modification FAR at index %d: nil FAR", index)
+			return nil, nil, fmt.Errorf("build Session Modification FAR at index %d: nil FAR", index)
 		}
+		if seenFARs[far.FARID] {
+			continue
+		}
+		seenFARs[far.FARID] = true
+
 		var ruleIE *ie.IE
 		var err error
 		switch far.State {
@@ -100,60 +138,78 @@ func BuildSessionModificationRequest(
 			ruleIE, err = newUpdateFARIE(smContext.FARToSend(far))
 		case context.RULE_REMOVE:
 			ruleIE = ie.NewRemoveFAR(ie.NewFARID(far.FARID))
+		case context.RULE_CREATE:
+			continue
+		default:
+			return nil, nil, fmt.Errorf("build Session Modification FAR %d: unsupported state %d", far.FARID, far.State)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("build Session Modification FAR %d: %w", far.FARID, err)
+			return nil, nil, fmt.Errorf("build Session Modification FAR %d: %w", far.FARID, err)
 		}
 		if ruleIE != nil {
 			ies = append(ies, ruleIE)
 		}
-		far.State = context.RULE_CREATE
+		changes.add(&far.State, context.RULE_CREATE)
 	}
 
 	createBARs := 0
+	seenBARs := make(map[uint8]bool)
 	for index, bar := range barList {
 		if bar == nil {
-			return nil, fmt.Errorf("build Session Modification BAR at index %d: nil BAR", index)
+			return nil, nil, fmt.Errorf("build Session Modification BAR at index %d: nil BAR", index)
 		}
+		if seenBARs[bar.BARID] {
+			continue
+		}
+		seenBARs[bar.BARID] = true
+
 		if bar.State == context.RULE_INITIAL {
 			createBARs++
 			ies = append(ies, newCreateBARIE(bar))
+			changes.add(&bar.State, context.RULE_CREATE)
+		} else if bar.State != context.RULE_CREATE {
+			return nil, nil, fmt.Errorf("build Session Modification BAR %d: unsupported state %d", bar.BARID, bar.State)
 		}
 	}
 	if createBARs > 1 {
-		return nil, fmt.Errorf("build PFCP Session Modification Request: %d Create BAR IEs, want at most 1", createBARs)
+		return nil, nil, fmt.Errorf("build PFCP Session Modification Request: %d Create BAR IEs, want at most 1", createBARs)
 	}
 
 	qerByID := make(map[uint32]*context.QER, len(qerList))
 	for index, qer := range qerList {
 		if qer == nil {
-			return nil, fmt.Errorf("build Session Modification QER at index %d: nil QER", index)
+			return nil, nil, fmt.Errorf("build Session Modification QER at index %d: nil QER", index)
 		}
 		qerByID[qer.QERID] = qer
 	}
 	for _, qerID := range sortedRuleIDs(qerByID) {
 		qer := qerByID[qerID]
+		if qer.State > context.RULE_QUERY {
+			return nil, nil, fmt.Errorf("build Session Modification QER %d: unsupported state %d", qer.QERID, qer.State)
+		}
 		if retiredQERs[qerID] {
 			if qer.State != context.RULE_INITIAL {
 				ies = append(ies, ie.NewRemoveQER(ie.NewQERID(qerID)))
 			}
-			qer.State = context.RULE_REMOVE
+			changes.add(&qer.State, context.RULE_REMOVE)
 			continue
 		}
 		if qer.State == context.RULE_INITIAL {
 			createQER, err := newCreateQERIE(qer)
 			if err != nil {
-				return nil, fmt.Errorf("build Session Modification QER %d: %w", qer.QERID, err)
+				return nil, nil, fmt.Errorf("build Session Modification QER %d: %w", qer.QERID, err)
 			}
 			ies = append(ies, createQER)
+			changes.add(&qer.State, context.RULE_CREATE)
+		} else if qer.State != context.RULE_CREATE && qer.State != context.RULE_REMOVE {
+			return nil, nil, fmt.Errorf("build Session Modification QER %d: unsupported state %d", qer.QERID, qer.State)
 		}
-		qer.State = context.RULE_CREATE
 	}
 
 	urrByID := make(map[uint32]*context.URR, len(urrList))
 	for index, urr := range urrList {
 		if urr == nil {
-			return nil, fmt.Errorf("build Session Modification URR at index %d: nil URR", index)
+			return nil, nil, fmt.Errorf("build Session Modification URR at index %d: nil URR", index)
 		}
 		urrByID[urr.URRID] = urr
 	}
@@ -164,28 +220,33 @@ func BuildSessionModificationRequest(
 		case context.RULE_INITIAL:
 			createURR, err := newCreateURRIE(urr)
 			if err != nil {
-				return nil, fmt.Errorf("build Session Modification Create URR %d: %w", urr.URRID, err)
+				return nil, nil, fmt.Errorf("build Session Modification Create URR %d: %w", urr.URRID, err)
 			}
 			ies = append(ies, createURR)
-			smContext.SetUrrState(upfUUID, urr.URRID, context.RULE_CREATE)
+			changes.addURR(smContext, upfUUID, urr.URRID)
 		case context.RULE_UPDATE:
 			updateURR, err := newUpdateURRIE(urr)
 			if err != nil {
-				return nil, fmt.Errorf("build Session Modification Update URR %d: %w", urr.URRID, err)
+				return nil, nil, fmt.Errorf("build Session Modification Update URR %d: %w", urr.URRID, err)
 			}
 			ies = append(ies, updateURR)
-			smContext.SetUrrState(upfUUID, urr.URRID, context.RULE_CREATE)
+			changes.addURR(smContext, upfUUID, urr.URRID)
 		case context.RULE_REMOVE:
 			ies = append(ies, ie.NewRemoveURR(ie.NewURRID(urr.URRID)))
 		case context.RULE_QUERY:
 			ies = append(ies, ie.NewQueryURR(ie.NewURRID(urr.URRID)))
-			smContext.SetUrrState(upfUUID, urr.URRID, context.RULE_CREATE)
+			changes.addURR(smContext, upfUUID, urr.URRID)
+		case context.RULE_CREATE:
+			continue
+		default:
+			return nil, nil, fmt.Errorf("build Session Modification URR %d: unsupported state %d",
+				urr.URRID, smContext.GetUrrState(upfUUID, urr.URRID))
 		}
 	}
 
 	return goPfcpMessage.NewSessionModificationRequest(
 		1, 0, sessionContext.RemoteSEID, 0, 12, ies...,
-	), nil
+	), changes, nil
 }
 
 func newUpdatePDRIE(pdr *context.PDR) (*ie.IE, error) {
@@ -323,8 +384,7 @@ func newUpdateURRIE(urr *context.URR) (*ie.IE, error) {
 	return ie.NewUpdateURR(children...), nil
 }
 
-// Evaluate before building PDR IEs mutates their pending states. A partial
-// update must also account for live PDRs omitted from the current batch.
+// Account for live PDRs omitted from a partial update when retiring QERs.
 func unreferencedRetiringQERs(existing map[uint16]*context.PDR, pending []*context.PDR) map[uint32]bool {
 	retiring := make(map[uint32]bool)
 	live := make(map[uint32]bool)
