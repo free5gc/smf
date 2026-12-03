@@ -36,6 +36,15 @@ const (
 type ruleReportPCF struct {
 	mu      sync.Mutex
 	updates []models.Pcf_SMPolCtrl_SmPolicyUpdateContextData
+	// SM policy decision answered to the updates; an empty decision if not set
+	decision string
+}
+
+// answer sets the SM policy decision answered to the next SM policy updates.
+func (f *ruleReportPCF) answer(decision string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.decision = decision
 }
 
 func (f *ruleReportPCF) received() []models.Pcf_SMPolCtrl_SmPolicyUpdateContextData {
@@ -98,9 +107,13 @@ func newRuleReportTestSession(t *testing.T) (*Processor, *smf_context.SMContext,
 		}
 		pcf.mu.Lock()
 		pcf.updates = append(pcf.updates, update)
+		decision := pcf.decision
 		pcf.mu.Unlock()
+		if decision == "" {
+			decision = "{}"
+		}
 		w.Header().Set("Content-Type", "application/json")
-		if _, err := w.Write([]byte("{}")); err != nil {
+		if _, err := w.Write([]byte(decision)); err != nil {
 			t.Errorf("write SmPolicyDecision: %v", err)
 		}
 	}))
@@ -336,6 +349,247 @@ func TestPolicyUpdateNotifyReportsMissingFlowInformation(t *testing.T) {
 		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
 		FailureCode: models.Pcf_SMPolCtrl_FailureCode_MISS_FLOW_INFO,
 	}}, report.RuleReports)
+}
+
+// failQosFlowSetup answers a PDU Session Resource Modify Response failing to set up QFI 2, so that
+// its PCC rule is reported to the PCF.
+func failQosFlowSetup(t *testing.T, p *Processor, sm *smf_context.SMContext) {
+	t.Helper()
+	transfer, err := ngapie.MarshalBinary(&ngapie.PDUSessionResourceModifyResponseTransfer{
+		QosFlowFailedToAddOrModifyList: &ngapie.QosFlowListWithCause{List: []ngapie.QosFlowWithCauseItem{{
+			QosFlowIdentifier: &ngapie.QosFlowIdentifier{Value: 2},
+			Cause: &ngapie.Cause{Choice: &ngapie.CauseRadioNetwork{
+				Value: ngapie.CauseRadioNetworkPresentUnspecified,
+			}},
+		}}},
+	})
+	require.NoError(t, err)
+	rec := ueQosModUpdateSMContext(t, p, sm, models.UpdateSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+			N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_RSP,
+			N2SmInfo:     &models.RefToBinaryData{ContentId: "N2"},
+		},
+		BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "N2", Content: transfer},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// hasPccRule reports whether the SM context has the PCC rule, under the SM context lock.
+func hasPccRule(sm *smf_context.SMContext, id string) bool {
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	_, ok := sm.PCCRules[id]
+	return ok
+}
+
+// The policies the PCF updates in its response to a PCC rule report are enforced (TS 29.512
+// clause 4.2.4.2): here it removes the reported PCC rule.
+func TestRuleReportResponseIsEnforced(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	pcf.answer(`{"pccRules":{"` + ruleReportTestPccRule + `":null},"qosDecs":{"` + ruleReportTestQosID + `":null}}`)
+
+	failQosFlowSetup(t, p, sm)
+
+	require.Eventually(t, func() bool { return !hasPccRule(sm, ruleReportTestPccRule) },
+		2*time.Second, 10*time.Millisecond)
+	sm.SMLock.Lock()
+	require.NotContains(t, sm.QosDatas, ruleReportTestQosID)
+	sm.SMLock.Unlock()
+	require.Len(t, pcf.received(), 1)
+}
+
+// An empty decision answered to a PCC rule report leaves the policies unchanged (TS 29.512
+// clause 4.2.4.2, NOTE 5).
+func TestRuleReportEmptyResponseKeepsPolicies(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+
+	failQosFlowSetup(t, p, sm)
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	require.True(t, hasPccRule(sm, ruleReportTestPccRule))
+}
+
+// PCC rules returned to a PCC rule report that cannot be installed either are reported again, a
+// bounded number of times in a row.
+func TestRuleReportResponseFailingAgainIsBounded(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	pcf.answer(`{"pccRules":{"PccRuleId-3":{"pccRuleId":"PccRuleId-3","precedence":101,` +
+		`"refQosData":["QosId-unknown"],"flowInfos":[{"flowDescription":` +
+		`"permit out 17 from 192.0.2.203/32 9999 to assigned"}]}}}`)
+
+	failQosFlowSetup(t, p, sm)
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1+maxRuleReportRounds },
+		2*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	updates := pcf.received()
+	require.Len(t, updates, 1+maxRuleReportRounds, "not reported endlessly")
+	for _, update := range updates[1:] {
+		require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+			PccRuleIds:  []string{"PccRuleId-3"},
+			RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+		}}, update.RuleReports)
+	}
+	require.False(t, hasPccRule(sm, "PccRuleId-3"))
+	require.True(t, hasPccRule(sm, ruleReportTestPccRule))
+
+	// Another PCC rule failing in a decision the PCF returns to another SM policy update, e.g. an
+	// access network information report, is still reported, once.
+	p.enforceSmPolicyUpdateResponse(sm.Ref, ruleReportTestDecision(t,
+		`"PccRuleId-5":{"pccRuleId":"PccRuleId-5","precedence":105,"refQosData":["QosId-unknown"],`+
+			`"flowInfos":[{"flowDescription":"permit out 17 from 192.0.2.205/32 9999 to assigned"}]}`))
+	require.Eventually(t, func() bool { return len(pcf.received()) == 2+maxRuleReportRounds },
+		2*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	updates = pcf.received()
+	require.Len(t, updates, 2+maxRuleReportRounds)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{"PccRuleId-5"},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+	}}, updates[1+maxRuleReportRounds].RuleReports)
+}
+
+// failingRuleReportTestRule is a PCC rule failing with UNKNOWN_REF_ID, as the QoS data it
+// refers to is unknown.
+const failingRuleReportTestRule = `"PccRuleId-3":{"pccRuleId":"PccRuleId-3","precedence":101,` +
+	`"refQosData":["QosId-unknown"],"flowInfos":[{"flowDescription":` +
+	`"permit out 17 from 192.0.2.203/32 9999 to assigned"}]}`
+
+// validRuleReportTestRule is a PCC rule that can be installed.
+const validRuleReportTestRule = `"PccRuleId-4":{"pccRuleId":"PccRuleId-4","precedence":102,` +
+	`"refQosData":["` + ruleReportTestQosID + `"],"flowInfos":[{"flowDescription":` +
+	`"permit out 17 from 192.0.2.204/32 9999 to assigned"}]}`
+
+func ruleReportTestDecision(t *testing.T, pccRules string) *models.Pcf_SMPolCtrl_SmPolicyDecision {
+	t.Helper()
+	decision := new(models.Pcf_SMPolCtrl_SmPolicyDecision)
+	require.NoError(t, json.Unmarshal([]byte(`{"pccRules":{`+pccRules+`}}`), decision))
+	return decision
+}
+
+func setRuleReportRound(sm *smf_context.SMContext, id string, code models.Pcf_SMPolCtrl_FailureCode) {
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	sm.RuleReportRounds = map[string]smf_context.RuleReportRound{
+		id: {FailureCode: code, Count: maxRuleReportRounds},
+	}
+}
+
+// A decision returned once a PCC rule is no longer reported is still enforced: the PCC rules it
+// removes are removed, only the PCC rule failing again for the same reason is not reported again.
+func TestRuleReportResponseEnforcedOnceBounded(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID)
+
+	var decision models.Pcf_SMPolCtrl_SmPolicyDecision
+	require.NoError(t, json.Unmarshal([]byte(`{"pccRules":{"`+ruleReportTestPccRule+`":null,`+
+		failingRuleReportTestRule+`},"qosDecs":{"`+ruleReportTestQosID+`":null}}`), &decision))
+	p.enforceSmPolicyUpdateResponse(sm.Ref, &decision)
+
+	require.False(t, hasPccRule(sm, ruleReportTestPccRule), "removal enforced")
+	require.False(t, hasPccRule(sm, "PccRuleId-3"))
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, pcf.received(), "not reported again")
+}
+
+// The bound applies per PCC rule and failure code: once a PCC rule is no longer reported, another
+// PCC rule failing, here as it is not installed with it, is still reported (TS 29.512 clause
+// 4.2.4.15).
+func TestRuleReportBoundKeepsNewFailures(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID)
+
+	p.enforceSmPolicyUpdateResponse(sm.Ref,
+		ruleReportTestDecision(t, failingRuleReportTestRule+`,`+validRuleReportTestRule))
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{"PccRuleId-4"},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+	}}, pcf.received()[0].RuleReports)
+	require.False(t, hasPccRule(sm, "PccRuleId-4"))
+}
+
+// A PCC rule no longer reported is reported again when it fails for another reason.
+func TestRuleReportBoundKeepsOtherFailureCode(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_INCOR_FLOW_INFO)
+
+	p.enforceSmPolicyUpdateResponse(sm.Ref, ruleReportTestDecision(t, failingRuleReportTestRule))
+
+	require.Eventually(t, func() bool { return len(pcf.received()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{"PccRuleId-3"},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+	}}, pcf.received()[0].RuleReports)
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	require.Equal(t, smf_context.RuleReportRound{
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID, Count: 1,
+	}, sm.RuleReportRounds["PccRuleId-3"])
+}
+
+// The count of a PCC rule is reset once it is installed, or provided by the PCF on its own
+// initiative.
+func TestRuleReportBoundReset(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	setRuleReportRound(sm, "PccRuleId-4", models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL)
+
+	p.enforceSmPolicyUpdateResponse(sm.Ref, ruleReportTestDecision(t, validRuleReportTestRule))
+
+	require.True(t, hasPccRule(sm, "PccRuleId-4"))
+	sm.SMLock.Lock()
+	require.NotContains(t, sm.RuleReportRounds, "PccRuleId-4")
+	sm.SMLock.Unlock()
+
+	setRuleReportRound(sm, "PccRuleId-3", models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID)
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	p.HandleSMPolicyUpdateNotify(ginCtx, models.Pcf_SMPolCtrl_SmPolicyNotification{
+		SmPolicyDecision: ruleReportTestDecision(t, failingRuleReportTestRule),
+	}, sm.Ref)
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	require.NotContains(t, sm.RuleReportRounds, "PccRuleId-3")
+	require.Empty(t, pcf.received())
+}
+
+// The policies the PCF updates in its response to an access network information report are
+// enforced as well (TS 29.512 clause 4.2.4.2): here it withdraws the AN_INFO trigger.
+func TestAccessNetworkInfoReportResponseIsEnforced(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	pcf.answer(`{"policyCtrlReqTriggers":["PLMN_CH"]}`)
+	sm.Smf_PDUSess_SmContextCreateData.UeLocation = &models.UserLocation{NrLocation: &models.NrLocation{
+		Tai: &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
+	}}
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		SuppFeat: smf_context.SmPolicySuppFeat,
+		PolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO,
+		},
+		LastReqRuleData: []models.Pcf_SMPolCtrl_RequestedRuleData{{
+			RefPccRuleIds: []string{ruleReportTestPccRule},
+			ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+				models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO,
+			},
+		}},
+	}
+	sm.SMLock.Lock()
+	sm.RecordSmPolicyDecision(decision)
+	p.reportAccessNetworkInfo(sm, decision)
+	sm.SMLock.Unlock()
+
+	require.Eventually(t, func() bool {
+		sm.SMLock.Lock()
+		defer sm.SMLock.Unlock()
+		return !sm.AnInfoTriggerSet
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Len(t, pcf.received(), 1, "the access network information report")
+	require.True(t, hasPccRule(sm, ruleReportTestPccRule))
 }
 
 // mustModifyResponse is a PDU Session Resource Modify Response Transfer with no failed QoS flow.

@@ -205,6 +205,9 @@ type SMContext struct {
 	AdditionalQosFlows      map[uint8]*QoSFlow // Key: qfi
 	// QoS flows the AN failed to set up or modify, not yet reported to the PCF
 	failedQosFlows []failedQosFlow
+	// Per PCC rule ID, the consecutive reports of the PCC rule failing again with the same failure
+	// code in the SM policy decisions the PCF returns to SM policy updates
+	RuleReportRounds map[string]RuleReportRound
 
 	// URR
 	UrrIDGenerator     *idgenerator.IDGenerator

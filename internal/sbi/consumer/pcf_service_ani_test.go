@@ -78,12 +78,14 @@ func TestSendSMPolicyAssociationUpdateByAccessNetworkInfo(t *testing.T) {
 		ServingNetwork: &models.PlmnIdNid{Mcc: "208", Mnc: "93"},
 		UeTimeZone:     "+08:00",
 	}
-	require.NoError(t, c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(&aniTestPcfProfile, aniTestSmPolicyID, report))
+	decision, err := c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(&aniTestPcfProfile, aniTestSmPolicyID, report)
+	require.NoError(t, err)
 	require.True(t, gock.IsDone())
 	require.Equal(t, *report, got)
+	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyDecision{}, decision, "the PCF did not update the policies")
 
-	require.Error(t, c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(
-		&models.Nrf_NFDisc_NFProfile{}, aniTestSmPolicyID, report), "no PCF selected")
+	_, err = c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(&models.Nrf_NFDisc_NFProfile{}, aniTestSmPolicyID, report)
+	require.Error(t, err, "no PCF selected")
 }
 
 // TS 29.512 clause 4.2.5.2: the access network information is provided at termination with NetLoc.

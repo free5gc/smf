@@ -102,26 +102,17 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	smContext.CheckState(smf_context.Active)
-	// Wait till the state becomes Active again
-	// TODO: implement waiting in concurrent architecture
-
-	smContext.SetState(smf_context.ModificationPending)
-	smContext.RecordSmPolicyDecision(decision)
-
-	// Update SessionRule from decision
-	if err := smContext.ApplySessionRules(decision); err != nil {
-		// TODO: Fill the error body
-		smContext.Log.Errorf("SMPolicyUpdateNotify err: %v", err)
-		c.Status(http.StatusBadRequest)
-		return
+	// PCC rules provided by the PCF on its own initiative: their reports are bounded afresh.
+	if decision != nil {
+		for id := range decision.PccRules {
+			delete(smContext.RuleReportRounds, id)
+		}
 	}
-
-	// TODO: Response data type -
-	// [200 OK] UeCampingRep
-	// [200 OK] array(PartialSuccessReport)
-	if err := smContext.ApplyPccRules(decision); err != nil {
-		smContext.Log.Errorf("apply sm policy decision error: %+v", err)
+	if err := p.enforceSmPolicyDecision(smContext, decision); err != nil {
+		smContext.Log.Errorf("SMPolicyUpdateNotify err: %+v", err)
+		// TODO: Response data type -
+		// [200 OK] UeCampingRep
+		// [200 OK] array(PartialSuccessReport)
 		// The SMF enforces the PCC rules of a decision all together, so that none is installed:
 		// all of them are reported in an ErrorReport (subclause 4.2.3.2 in TS29512). Installing
 		// the other PCC rules with a PartialSuccessReport is not supported.
@@ -134,6 +125,31 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 		return
 	}
 
+	c.Status(http.StatusNoContent)
+}
+
+// enforceSmPolicyDecision enforces the policies of an SM policy decision provided by the PCF,
+// either in an SM policy update notification or in the response to an SM policy update. The
+// caller holds the SM context lock.
+func (p *Processor) enforceSmPolicyDecision(
+	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) error {
+	smContext.CheckState(smf_context.Active)
+	// Wait till the state becomes Active again
+	// TODO: implement waiting in concurrent architecture
+
+	smContext.SetState(smf_context.ModificationPending)
+	smContext.RecordSmPolicyDecision(decision)
+
+	// Update SessionRule from decision
+	if err := smContext.ApplySessionRules(decision); err != nil {
+		return err
+	}
+
+	if err := smContext.ApplyPccRules(decision); err != nil {
+		return err
+	}
+
 	smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
 	p.ActivateUPFSession(smContext, nil)
@@ -143,13 +159,13 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	smContext.PostRemoveDataPath()
 
 	p.reportAccessNetworkInfo(smContext, decision)
-
-	c.Status(http.StatusNoContent)
+	return nil
 }
 
 // reportAccessNetworkInfo reports the access network information requested in an SM policy
-// decision, if any (subclause 4.2.4.9 in TS29512). The information the SMF does not have is
-// requested from the AMF first, which provides it in its response or notifies it later. It is sent
+// decision, if any (subclause 4.2.4.9 in TS29512), then enforces the policies the PCF updated in
+// its response (subclause 4.2.4.2 in TS29512). The information the SMF does not have is requested
+// from the AMF first, which provides it in its response or notifies it later. It is sent
 // asynchronously, without the SM context lock held by the caller.
 func (p *Processor) reportAccessNetworkInfo(
 	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
@@ -163,7 +179,7 @@ func (p *Processor) reportAccessNetworkInfo(
 		PcfProfile: smContext.SelectedPCFProfile, SmPolicyID: smContext.SMPolicyID,
 	}
 	if !missing.Location && !missing.TimeZone {
-		go p.sendAccessNetworkInfoReport(pending)
+		go p.sendAccessNetworkInfoReport(smContext.Ref, pending)
 		return
 	}
 	// The information the SMF does not have is requested from the AMF, which provides it in its
@@ -179,7 +195,7 @@ func (p *Processor) reportAccessNetworkInfo(
 			// Nothing to wait for: the report is sent with the information the SMF has.
 			logger.PduSessLog.Warnf("Access network information from the AMF unavailable: %v", err)
 			if stopWaitingAccessNetworkInfo(smContext, pending) {
-				p.sendAccessNetworkInfoReport(pending)
+				p.sendAccessNetworkInfoReport(smContext.Ref, pending)
 			}
 			return
 		}
@@ -212,7 +228,7 @@ func (p *Processor) completeAccessNetworkInfo(
 	completed := smContext.CompletePendingAccessNetworkInfo(ueLocation, ueTimeZone)
 	smContext.SMLock.Unlock()
 	for _, pending := range completed {
-		go p.sendAccessNetworkInfoReport(pending)
+		go p.sendAccessNetworkInfoReport(smContext.Ref, pending)
 	}
 }
 
@@ -227,12 +243,17 @@ func stopWaitingAccessNetworkInfo(
 }
 
 // sendAccessNetworkInfoReport sends an access network information report to the PCF, without the
-// SM context lock held.
-func (p *Processor) sendAccessNetworkInfoReport(pending *smf_context.PendingAccessNetworkInfo) {
-	if err := p.Consumer().SendSMPolicyAssociationUpdateByAccessNetworkInfo(
-		&pending.PcfProfile, pending.SmPolicyID, pending.Report); err != nil {
+// SM context lock held, and enforces the policies the PCF updated in its response.
+func (p *Processor) sendAccessNetworkInfoReport(
+	smContextRef string, pending *smf_context.PendingAccessNetworkInfo,
+) {
+	updated, err := p.Consumer().SendSMPolicyAssociationUpdateByAccessNetworkInfo(
+		&pending.PcfProfile, pending.SmPolicyID, pending.Report)
+	if err != nil {
 		logger.PduSessLog.Errorf("Report access network information failed: %v", err)
+		return
 	}
+	p.enforceSmPolicyUpdateResponse(smContextRef, updated)
 }
 
 func SendUpPathChgEventExposureNotification(
