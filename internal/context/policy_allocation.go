@@ -18,7 +18,10 @@ type PolicyAllocation struct {
 	Outcomes      map[string]bool
 	NewNasRuleIDs map[string]uint8
 	Done          chan struct{}
-	Timer         *time.Timer
+	Timer         *time.Timer // NG-RAN response deadline, independent of NAS T3591.
+	NASTimer      *Timer
+	UEComplete    bool
+	RANComplete   bool
 }
 
 // KeepInstalledRules drops rules that a partially accepted policy decision did

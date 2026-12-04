@@ -603,6 +603,10 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 				receiveN2(&ngapie.PDUSessionResourceModifyResponseTransfer{})
 				require.Empty(t, reports, "a response without the requested QFI must not report success")
 				receiveN2(&transferRsp)
+				if tc.ranAccepts {
+					require.NotNil(t, sm.PendingPolicyAllocation, "RAN acceptance must still wait for the UE")
+					receivePolicyAllocationN1(t, p, sm, false, 0)
+				}
 			} else {
 				require.Empty(t, transfers)
 			}
@@ -610,6 +614,18 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 			require.Nil(t, sm.PendingPolicyAllocation)
 			if !tc.ranAccepts {
 				require.NotContains(t, sm.PCCRules, id)
+				if tc.pfcpCause != ie.CauseRequestAccepted {
+					select {
+					case report := <-reports:
+						require.Empty(t, report.RepPolicyCtrlReqTriggers)
+						require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+							PccRuleIds: []string{id}, RuleStatus: models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+							FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+						}}, report.RuleReports)
+					case <-time.After(time.Second):
+						t.Fatal("UPF rejection was not reported to PCF")
+					}
+				}
 				requireNoSuccessfulAllocation(t, reports)
 				return
 			}
@@ -666,4 +682,197 @@ func newQoSAllocationTestServer(t *testing.T, fn http.HandlerFunc) *httptest.Ser
 	server.Start()
 	t.Cleanup(server.Close)
 	return server
+}
+
+func receivePolicyAllocationN1(t *testing.T, p *Processor, sm *smf_context.SMContext, reject bool, pti uint8) {
+	t.Helper()
+	var command message.GSMMessage = &message.PDUSessModComplete{PDUSessId: uint8(sm.PDUSessionID), PTI: pti}
+	if reject {
+		command = &message.PDUSessModCmdRej{
+			PDUSessId: uint8(sm.PDUSessionID), PTI: pti, Cause5GSM: &nasie.Cause5GSM{Value: 0x53},
+		}
+	}
+	nas, err := command.MarshalBinary()
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+	p.HandlePDUSessionSMContextUpdate(c, models.UpdateSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateData{}, BinaryDataN1SmMessage: related("GSM_NAS", nas),
+	}, sm.Ref)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func receivePolicyAllocationN2(t *testing.T, p *Processor, sm *smf_context.SMContext) {
+	t.Helper()
+	transfer := &ngapie.PDUSessionResourceModifyResponseTransfer{
+		QosFlowAddOrModifyResponseList: &ngapie.QosFlowAddOrModifyResponseList{
+			List: []ngapie.QosFlowAddOrModifyResponseItem{{QosFlowIdentifier: &ngapie.QosFlowIdentifier{
+				Value: int64(sm.PCCRules["PccRuleId-2"].QFI),
+			}}},
+		},
+	}
+	encoded, err := ngapie.MarshalBinary(transfer)
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	p.HandlePDUSessionSMContextUpdate(c, models.UpdateSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+			N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_RSP,
+		},
+		BinaryDataN2SmInformation: related("PDU_RES_MOD_RSP", encoded),
+	}, sm.Ref)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func startPolicyAllocationTimerTest(t *testing.T, expiry time.Duration) (
+	*Processor, *smf_context.SMContext, <-chan models.N1N2MessageTransferRequestBody,
+	<-chan models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
+) {
+	t.Helper()
+	p, sm := newUEQosModTestSession(t, &ueQosModPFCPClient{cause: ie.CauseRequestAccepted})
+	sm.UpCnxState = models.Smf_PDUSess_UpCnxState_ACTIVATED
+	factory.SmfConfig.Configuration.T3591 = &factory.TimerValue{Enable: true, ExpireTime: expiry, MaxRetryTimes: 1}
+	reports := make(chan models.Pcf_SMPolCtrl_SmPolicyUpdateContextData, 8)
+	pcf := newQoSAllocationTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var report models.Pcf_SMPolCtrl_SmPolicyUpdateContextData
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&report))
+		reports <- report
+		w.WriteHeader(http.StatusNoContent)
+	})
+	addr := pcf.Listener.Addr().(*net.TCPAddr)
+	sm.SelectedPCFProfile.NfServices[0].IpEndPoints[0].Ipv4Address = addr.IP.String()
+	sm.SelectedPCFProfile.NfServices[0].IpEndPoints[0].Port = int32(addr.Port)
+	transfers := make(chan models.N1N2MessageTransferRequestBody, 8)
+	amf := newQoSAllocationTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var transfer models.N1N2MessageTransferRequestBody
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) || !assert.NoError(t, openapi.Deserialize(&transfer, body, r.Header.Get("Content-Type"))) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		transfers <- transfer
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(models.Amf_Comm_N1N2MessageTransferRspData{
+			Cause: models.Amf_Comm_N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED,
+		}))
+	})
+	sm.CommunicationClientApiPrefix = amf.URL
+	decision := ueQosModTestDecision()
+	decision.QosDecs[ueQosModTestQosID].Var5qi = 2
+	decision.LastReqRuleData = []models.Pcf_SMPolCtrl_RequestedRuleData{{
+		RefPccRuleIds: []string{"PccRuleId-2"},
+		ReqData:       []models.Pcf_SMPolCtrl_RequestedRuleDataType{models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO},
+	}}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	p.HandleSMPolicyUpdateNotify(c, models.Pcf_SMPolCtrl_SmPolicyNotification{SmPolicyDecision: &decision}, sm.Ref)
+	require.Equal(t, http.StatusNoContent, c.Writer.Status())
+	t.Cleanup(func() {
+		sm.SMLock.Lock()
+		defer sm.SMLock.Unlock()
+		if allocation := sm.PendingPolicyAllocation; allocation != nil {
+			allocation.Timer.Stop()
+			sm.StopT3591()
+			sm.PendingPolicyAllocation = nil
+			close(allocation.Done)
+		}
+	})
+	return p, sm, transfers, reports
+}
+
+func TestPolicyAllocationT3591(t *testing.T) {
+	p, sm, transfers, reports := startPolicyAllocationTimerTest(t, 60*time.Millisecond)
+	initial := <-transfers
+	sm.SMLock.Lock()
+	allocation, timer := sm.PendingPolicyAllocation, sm.T3591
+	sm.SMLock.Unlock()
+	receivePolicyAllocationN2(t, p, sm)
+	for count := 0; count < 4; count++ {
+		select {
+		case retry := <-transfers:
+			require.Equal(t, relatedBytes(initial.BinaryDataN1Message), relatedBytes(retry.BinaryDataN1Message))
+			require.Nil(t, retry.JsonData.N2InfoContainer, "T3591 retransmits N1 only")
+			require.Nil(t, retry.BinaryDataN2Information)
+			if count == 0 {
+				sm.SMLock.Lock()
+				pending := sm.PendingPolicyAllocation
+				sm.SMLock.Unlock()
+				require.Same(t, allocation, pending, "first NAS expiry must not abort")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing T3591 retransmission")
+		}
+	}
+	select {
+	case <-allocation.Done:
+	case <-time.After(time.Second):
+		t.Fatal("fifth T3591 expiry did not finish the procedure")
+	}
+	require.EqualValues(t, 5, timer.ExpireTimes())
+	sm.SMLock.Lock()
+	pending, nasTimer, state := sm.PendingPolicyAllocation, sm.T3591, sm.State()
+	_, installed := sm.PCCRules["PccRuleId-2"]
+	sm.SMLock.Unlock()
+	require.Nil(t, pending)
+	require.Nil(t, nasTimer)
+	require.False(t, installed)
+	require.Equal(t, smf_context.Active, state)
+	select {
+	case report := <-reports:
+		require.Empty(t, report.RepPolicyCtrlReqTriggers)
+		require.Equal(t, models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL, report.RuleReports[0].FailureCode)
+	case <-time.After(time.Second):
+		t.Fatal("NAS timeout was not reported to PCF")
+	}
+}
+
+func TestPolicyAllocationN1AndN2AreIndependent(t *testing.T) {
+	const ranTimeout = "RAN timeout"
+	for _, mode := range []string{"UE first", "RAN first", ranTimeout, "UE rejects"} {
+		t.Run(mode, func(t *testing.T) {
+			p, sm, transfers, reports := startPolicyAllocationTimerTest(t, time.Hour)
+			<-transfers
+			allocation := sm.PendingPolicyAllocation
+			if mode == "UE first" || mode == ranTimeout {
+				receivePolicyAllocationN1(t, p, sm, false, 0)
+				require.Nil(t, sm.T3591)
+			} else {
+				receivePolicyAllocationN2(t, p, sm)
+				require.NotNil(t, sm.T3591, "RAN response must not stop T3591")
+			}
+			require.Same(t, allocation, sm.PendingPolicyAllocation)
+			require.Empty(t, reports)
+			switch mode {
+			case ranTimeout:
+				sm.SMLock.Lock()
+				allocation.Timer.Reset(time.Millisecond)
+				sm.SMLock.Unlock()
+				select {
+				case <-allocation.Done:
+				case <-time.After(time.Second):
+					t.Fatal("RAN deadline did not finish the procedure")
+				}
+			case "UE first":
+				receivePolicyAllocationN2(t, p, sm)
+			default:
+				receivePolicyAllocationN1(t, p, sm, false, 7)
+				require.Same(t, allocation, sm.PendingPolicyAllocation, "unrelated PTI must not complete the procedure")
+				receivePolicyAllocationN1(t, p, sm, mode == "UE rejects", 0)
+			}
+			select {
+			case report := <-reports:
+				if mode == "UE rejects" || mode == ranTimeout {
+					require.Empty(t, report.RepPolicyCtrlReqTriggers)
+					require.Equal(t, models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL, report.RuleReports[0].FailureCode)
+				} else {
+					require.Equal(t, []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+						models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO,
+					}, report.RepPolicyCtrlReqTriggers)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("PCF did not receive allocation outcome")
+			}
+		})
+	}
 }

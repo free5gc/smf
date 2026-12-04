@@ -12,9 +12,13 @@ import (
 	"github.com/free5gc/nas/message"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/pkg/factory"
 )
 
-const policyAllocationTimeout = 30 * time.Second
+const (
+	policyAllocationTimeout    = 30 * time.Second
+	policyAllocationNASRetries = 4 // TS 24.501 6.3.2.5: abort on the fifth expiry.
+)
 
 // lockPolicyUpdate serializes the initial policy notification with a pending
 // RAN procedure. The N2 handler acquires SMLock to complete that procedure.
@@ -40,6 +44,10 @@ func (p *Processor) lockPolicyUpdate(
 		sm.SMLock.Lock()
 		pending := sm.PendingPolicyAllocation
 		if pending == nil {
+			if sm.T3591 != nil {
+				unlock()
+				return nil, http.StatusConflict
+			}
 			break
 		}
 		unlock()
@@ -88,7 +96,7 @@ func (p *Processor) applyPolicyUpdateToUPF(sm *smf_context.SMContext, decision *
 
 	sm.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 	if success := p.ActivateUPFSession(sm, nil); !success && allocation != nil {
-		p.finishPolicyAllocation(sm, true)
+		p.failPolicyAllocation(sm)
 		return
 	}
 	sm.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
@@ -97,7 +105,7 @@ func (p *Processor) applyPolicyUpdateToUPF(sm *smf_context.SMContext, decision *
 	if allocation != nil {
 		if err := p.requestPolicyAllocation(sm, allocation); err != nil {
 			sm.Log.Warnf("Request NG-RAN resources for PCC rules: %v", err)
-			p.finishPolicyAllocation(sm, true)
+			p.failPolicyAllocation(sm)
 		}
 	}
 }
@@ -243,18 +251,14 @@ func (p *Processor) requestPolicyAllocation(sm *smf_context.SMContext, allocatio
 		}
 	}
 
-	upi := smf_context.GetUserPlaneInformation()
 	allocation.Timer = time.AfterFunc(policyAllocationTimeout, func() {
-		if upi != nil {
-			upi.Mu.RLock()
-			defer upi.Mu.RUnlock()
-		}
-		sm.SMLock.Lock()
-		defer sm.SMLock.Unlock()
-		if sm.PendingPolicyAllocation == allocation {
-			p.finishPolicyAllocation(sm, true)
-		}
+		withPolicyAllocation(sm, allocation, func() {
+			if !allocation.RANComplete {
+				p.failPolicyAllocation(sm)
+			}
+		})
 	})
+	p.startPolicyAllocationT3591(sm, allocation, nas)
 	return nil
 }
 
@@ -299,6 +303,10 @@ func (p *Processor) transferPolicyAllocation(sm *smf_context.SMContext, nas, n2 
 		},
 	}
 
+	if len(n2) == 0 {
+		request.BinaryDataN2Information = nil
+		request.JsonData.N2InfoContainer = nil
+	}
 	ctx, _, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
 		models.Nrf_NFMgmt_ServiceName_NAMF_COMM, models.Nrf_NFMgmt_NFType_AMF, sm.AMFProfile.NfInstanceId,
 	)
@@ -333,7 +341,17 @@ func (p *Processor) completePolicyAllocationFromN2(
 	switch infoType {
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_RSP:
 		if len(allocation.Outcomes) == len(allocation.RuleQFIs) {
-			p.finishPolicyAllocation(sm, true)
+			allocation.RANComplete = true
+			if allocation.Timer != nil {
+				allocation.Timer.Stop()
+			}
+			anyAccepted := false
+			for _, accepted := range allocation.Outcomes {
+				anyAccepted = anyAccepted || accepted
+			}
+			if allocation.UEComplete || !anyAccepted {
+				p.finishPolicyAllocation(sm, true)
+			}
 		}
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL:
 		p.finishPolicyAllocation(sm, true)
@@ -351,6 +369,9 @@ func (p *Processor) finishPolicyAllocation(sm *smf_context.SMContext, rollback b
 	defer close(allocation.Done)
 	if allocation.Timer != nil {
 		allocation.Timer.Stop()
+	}
+	if sm.T3591 == allocation.NASTimer {
+		sm.StopT3591()
 	}
 	state := sm.State()
 	if smf_context.GetSMContextByRef(sm.Ref) != sm ||
@@ -431,4 +452,95 @@ func (p *Processor) restorePolicyAllocation(sm *smf_context.SMContext, allocatio
 		}
 	}
 	sm.PostRemoveDataPath()
+}
+
+// Timer callbacks share the N2 handler's lock order and ignore obsolete procedures.
+func withPolicyAllocation(sm *smf_context.SMContext, allocation *smf_context.PolicyAllocation, apply func()) {
+	upi := smf_context.GetUserPlaneInformation()
+	if upi != nil {
+		upi.Mu.RLock()
+		defer upi.Mu.RUnlock()
+	}
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	if sm.PendingPolicyAllocation == allocation {
+		apply()
+	}
+}
+
+func (p *Processor) startPolicyAllocationT3591(
+	sm *smf_context.SMContext, allocation *smf_context.PolicyAllocation, nas []byte,
+) {
+	config := factory.SmfConfig.Configuration.T3591
+	if config == nil || !config.Enable {
+		return
+	}
+	nas = slices.Clone(nas)
+	var timer *smf_context.Timer
+	timer = smf_context.NewTimer(config.ExpireTime, policyAllocationNASRetries, func(_ int32) {
+		withPolicyAllocation(sm, allocation, func() {
+			if sm.T3591 != timer {
+				return
+			}
+			if err := p.transferPolicyAllocation(sm, nas, nil); err != nil {
+				sm.Log.Warnf("Retransmit policy modification command: %v", err)
+			}
+		})
+	}, func() {
+		withPolicyAllocation(sm, allocation, func() {
+			if sm.T3591 == timer {
+				sm.T3591 = nil
+				sm.Log.Warn("T3591 expired five times; abort policy modification")
+				p.failPolicyAllocation(sm)
+			}
+		})
+	})
+	sm.T3591 = timer
+	allocation.NASTimer = timer
+}
+
+func (p *Processor) completePolicyAllocationFromN1(sm *smf_context.SMContext) {
+	if allocation := sm.PendingPolicyAllocation; allocation != nil {
+		allocation.UEComplete = true
+		if allocation.RANComplete {
+			p.finishPolicyAllocation(sm, true)
+		}
+	}
+}
+
+// Report failures after restoring the previous policy so ruleStatus describes
+// the rules that remain active. Explicit RAN failures use the existing N2 reporter.
+func (p *Processor) failPolicyAllocation(sm *smf_context.SMContext) {
+	allocation := sm.PendingPolicyAllocation
+	if allocation == nil {
+		return
+	}
+	var failed []string
+	for id, qfi := range allocation.RuleQFIs {
+		accepted, reported := allocation.Outcomes[id]
+		if (reported && !accepted) || (accepted && qfi == 0) {
+			continue
+		}
+		allocation.Outcomes[id] = false
+		failed = append(failed, id)
+	}
+	p.finishPolicyAllocation(sm, true)
+	if smf_context.GetSMContextByRef(sm.Ref) != sm || sm.PFCPReleaseDone ||
+		sm.State() == smf_context.InActive || sm.State() == smf_context.InActivePending {
+		return
+	}
+	slices.Sort(failed)
+	var reports []models.Pcf_SMPolCtrl_RuleReport
+	for _, id := range failed {
+		status := models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
+		if sm.PCCRules[id] != nil {
+			status = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
+		}
+		reports = append(reports, models.Pcf_SMPolCtrl_RuleReport{
+			PccRuleIds: []string{id}, FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+			RuleStatus: status,
+		})
+	}
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{PccRules: allocation.Rollback.PccRules}
+	p.reportPccRuleFailures(sm, boundRepeatedRuleReports(sm, decision, reports))
 }
