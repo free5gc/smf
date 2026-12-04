@@ -62,7 +62,9 @@ func sendSessionDeletion(
 			if causeErr != nil {
 				return nil, fmt.Errorf("decode PFCP Session Deletion Cause: %w", causeErr)
 			}
-			if cause == ie.CauseRequestAccepted {
+			// TS 29.244 V17.10.0, 6.3.4.3: Cause 65 confirms this session
+			// is absent and completes idempotent deletion after a lost response.
+			if cause == ie.CauseRequestAccepted || cause == ie.CauseSessionContextNotFound {
 				return response, nil
 			}
 			err = fmt.Errorf("PFCP Session Deletion rejected with Cause %d", cause)

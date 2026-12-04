@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
 )
+
+var errPFCPPolicyUpdate = errors.New("PFCP session update failed")
 
 func (p *Processor) HandleChargingNotification(
 	c *gin.Context,
@@ -102,6 +105,15 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
+	if !smContext.CheckState(smf_context.Active) {
+		// TS 29.512 V17.18.0, 4.2.3.2: report an error when the notification cannot be processed.
+		problem := openapi.ProblemDetailsSystemFailure("SM context is not active")
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+		c.Header("Content-Type", "application/problem+json")
+		c.JSON(http.StatusInternalServerError, problem)
+		return
+	}
+
 	// PCC rules provided by the PCF on its own initiative: their reports are bounded afresh.
 	if decision != nil {
 		for id := range decision.PccRules {
@@ -110,12 +122,21 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	}
 	if err := p.enforceSmPolicyDecision(smContext, decision); err != nil {
 		smContext.Log.Errorf("SMPolicyUpdateNotify err: %+v", err)
+		if errors.Is(err, errPFCPPolicyUpdate) {
+			// TS 29.512 V17.18.0, 4.2.3.2 and 5.7 require a notification error response.
+			// Use TS 29.500 V17.16.0, Table 5.2.7.2-1 SYSTEM_FAILURE for this
+			// aggregate PFCP failure when no per-rule cause is available here.
+			problem := openapi.ProblemDetailsSystemFailure(err.Error())
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+			c.Header("Content-Type", "application/problem+json")
+			c.JSON(http.StatusInternalServerError, problem)
+			return
+		}
 		// TODO: Response data type -
 		// [200 OK] UeCampingRep
 		// [200 OK] array(PartialSuccessReport)
-		// The SMF enforces the PCC rules of a decision all together, so that none is installed:
-		// all of them are reported in an ErrorReport (subclause 4.2.3.2 in TS29512). Installing
-		// the other PCC rules with a PartialSuccessReport is not supported.
+		// TS 29.512 V17.18.0, 4.2.3.2 and 4.2.3.16: use ErrorReport for the rejected
+		// PCC rules. The SMF enforces the rules together and does not use PartialSuccessReport.
 		if errorReport := pccRuleErrorReport(err); errorReport != nil {
 			c.JSON(http.StatusBadRequest, errorReport)
 			return
@@ -130,34 +151,70 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 
 // enforceSmPolicyDecision enforces the policies of an SM policy decision provided by the PCF,
 // either in an SM policy update notification or in the response to an SM policy update. The
-// caller holds the SM context lock.
+// caller holds the SM context lock. TS 29.512 V17.18.0, 4.2.4.2 also requires applying policy
+// changes in the PCF response.
 func (p *Processor) enforceSmPolicyDecision(
 	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
 ) error {
-	smContext.CheckState(smf_context.Active)
-	// Wait till the state becomes Active again
-	// TODO: implement waiting in concurrent architecture
-
+	previousState := smContext.State()
 	smContext.SetState(smf_context.ModificationPending)
-	smContext.RecordSmPolicyDecision(decision)
+	defer func() {
+		if smContext.State() == smf_context.ModificationPending {
+			smContext.SetState(previousState)
+		}
+	}()
+	restorePolicy := smContext.SavePolicy()
+	committed, pccAttempted := false, false
+	defer func() {
+		if !committed {
+			restorePolicy()
+			if pccAttempted {
+				smContext.RetainPolicyRemovals(decision)
+			}
+		}
+	}()
 
 	// Update SessionRule from decision
 	if err := smContext.ApplySessionRules(decision); err != nil {
 		return err
 	}
 
+	pccAttempted = true
 	if err := smContext.ApplyPccRules(decision); err != nil {
 		return err
 	}
 
 	smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
-	p.ActivateUPFSession(smContext, nil)
+	if result := p.activateUPFSession(smContext, nil); !result.success {
+		if result.changed {
+			// TS 29.244 V17.10.0, 6.4: no response does not prove rejection.
+			// A local rollback cannot undo remote acceptance. This implementation
+			// releases this PDU session (TS 23.502 V17.15.0, 4.3.4.2 steps 1e-3b)
+			// when it cannot confirm that the prior policy is still active.
+			committed = true // The release below owns cleanup of these allocations.
+			if p.releaseSession(smContext) != smf_context.SessionReleaseSuccess {
+				smContext.Log.Warn("PFCP policy failure: session deletion is unconfirmed")
+			}
+			smContext.SetState(smf_context.InActive)
+			sendNotify, removeContext := p.requestAMFToReleasePDUResources(smContext)
+			if sendNotify {
+				p.SendReleaseNotification(smContext)
+			}
+			if removeContext {
+				p.RemoveSMContextFromAllNF(smContext, false)
+			}
+		}
+		return errPFCPPolicyUpdate
+	}
 
 	smContext.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
 
 	smContext.PostRemoveDataPath()
+	committed = true
 
+	// TS 29.512 V17.18.0, 4.2.4.9: use the enforced decision's access network information trigger.
+	smContext.RecordSmPolicyDecision(decision)
 	p.reportAccessNetworkInfo(smContext, decision)
 	return nil
 }
