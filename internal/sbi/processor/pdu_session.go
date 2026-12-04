@@ -576,9 +576,19 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 			return
 		case *message.PDUSessModComplete:
-			smContext.StopT3591()
-		case *message.PDUSessModRej:
-			smContext.StopT3591()
+			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
+				smContext.StopT3591()
+				if m.PTI == 0 {
+					p.completePolicyAllocationFromN1(smContext)
+				}
+			}
+		case *message.PDUSessModCmdRej:
+			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
+				smContext.StopT3591()
+				if m.PTI == 0 {
+					p.failPolicyAllocation(smContext)
+				}
+			}
 		}
 	}
 
@@ -1097,6 +1107,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		smContext.SetState(smf_context.ModificationPending)
 		response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "Handover"}
 	}
+
+	p.completePolicyAllocationFromN2(smContext, smContextUpdateData.N2SmInfoType)
 
 	switch smContextUpdateData.HoState {
 	case models.Smf_PDUSess_HoState_PREPARING:

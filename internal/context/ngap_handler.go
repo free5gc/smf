@@ -110,6 +110,8 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 		return err
 	}
 
+	ctx.recordPolicyAllocationResponse(&resourceModifyResponseTransfer)
+
 	if DLInfo := resourceModifyResponseTransfer.DLNGUUPTNLInformation; DLInfo != nil {
 		if GTPTunnel := gtpTunnelFromUPTransport(DLInfo); GTPTunnel != nil {
 			ctx.Tunnel.UpdateANInformation(
