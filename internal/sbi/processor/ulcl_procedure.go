@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"reflect"
 
@@ -11,12 +13,24 @@ import (
 	"github.com/free5gc/smf/pkg/factory"
 )
 
-func (p *Processor) AddPDUSessionAnchorAndULCL(smContext *context.SMContext) error {
+func (p *Processor) AddPDUSessionAnchorAndULCL(smContext *context.SMContext) (resultErr error) {
 	smContext.Log.Infoln("In AddPDUSessionAnchorAndULCL")
 	bpMGR := smContext.BPManager
 
 	switch bpMGR.AddingPSAState {
 	case context.ActivatingDataPath:
+		bpMGR.BPStatus = context.AddingPSA
+		defer func() {
+			if resultErr != nil {
+				bpMGR.BPStatus = context.InitializedFail
+				// Exclude the failed path from later rule updates. Keep its allocations
+				// and known SEIDs for PDU Session release if any UPF applied rules.
+				bpMGR.ActivatingPath.Activated = false
+			}
+		}()
+		// TS 23.502 V17.15.0 §4.3.5.4 steps 2–6 build the additional path in
+		// order. TS 29.244 V17.10.0 §§6.3.2.2 and 6.3.3.2 continue the
+		// procedure on acceptance of the required N4 operations.
 		for {
 			bpMGR.ActivatingPath = nil
 			// select PSA2
@@ -27,8 +41,7 @@ func (p *Processor) AddPDUSessionAnchorAndULCL(smContext *context.SMContext) err
 			}
 			smContext.AllocateLocalSEIDForDataPath(bpMGR.ActivatingPath)
 			// select an upf as ULCL
-			err := bpMGR.FindULCL(smContext)
-			if err != nil {
+			if err := bpMGR.FindULCL(smContext); err != nil {
 				return err
 			}
 
@@ -43,33 +56,46 @@ func (p *Processor) AddPDUSessionAnchorAndULCL(smContext *context.SMContext) err
 			// N1N2MessageTransfer Here
 
 			// Establish PSA2
-			p.EstablishPSA2(smContext)
-
-			EstablishRANTunnelInfo(smContext)
-			// Establish ULCL
-			err = p.EstablishULCL(smContext)
-			if err != nil {
+			if err = p.EstablishPSA2(smContext); err != nil {
 				return err
 			}
 
-			p.UpdatePSA2DownLink(smContext)
+			EstablishRANTunnelInfo(smContext)
+			// Establish ULCL
+			if err = p.EstablishULCL(smContext); err != nil {
+				return err
+			}
 
-			p.UpdateRANAndIUPFUpLink(smContext)
+			if err = p.UpdatePSA2DownLink(smContext); err != nil {
+				return err
+			}
+
+			if err = p.UpdateRANAndIUPFUpLink(smContext); err != nil {
+				return err
+			}
 		}
+		if bpMGR.AddingPSAState == context.ActivatingDataPath {
+			bpMGR.BPStatus = context.InitializedSuccess
+		} else {
+			bpMGR.BPStatus = context.AddPSASuccess
+			logger.CtxLog.Infoln("[SMF] Add PSA success")
+		}
+		bpMGR.AddingPSAState = context.Finished
 	default:
 		logger.CtxLog.Warnln("unexpected status")
 	}
 	return nil
 }
 
-func (p *Processor) EstablishPSA2(smContext *context.SMContext) {
+func (p *Processor) EstablishPSA2(smContext *context.SMContext) error {
 	smContext.Log.Infoln("Establish PSA2")
 	bpMGR := smContext.BPManager
 	activatingPath := bpMGR.ActivatingPath
 	ulcl := bpMGR.ULCL
 	nodeAfterULCL := false
 	resChan := make(chan SendPfcpResult)
-	pendingUPFs := []string{}
+	pendingUPFs := 0
+	establishmentTargets := make(map[string]*PFCPState)
 
 	for node := activatingPath.FirstDPNode; node != nil; node = node.Next() {
 		if nodeAfterULCL {
@@ -102,11 +128,12 @@ func (p *Processor) EstablishPSA2(smContext *context.SMContext) {
 				})
 			}
 
-			curDPNodeIP := node.UPF.NodeID.ResolveNodeIdToIp().String()
-			pendingUPFs = append(pendingUPFs, curDPNodeIP)
+			nodeIP := node.GetNodeIP()
+			pendingUPFs++
 
-			sessionContext, exist := smContext.PFCPContext[node.GetNodeIP()]
-			if !exist || sessionContext.RemoteSEID == 0 {
+			sessionContext := smContext.PFCPContext[nodeIP]
+			if sessionContext == nil || sessionContext.RemoteSEID == 0 {
+				establishmentTargets[nodeIP] = pfcpState
 				go p.establishPfcpSession(smContext, pfcpState, resChan)
 			} else {
 				go p.modifyExistingPfcpSession(smContext, pfcpState, resChan, "")
@@ -118,10 +145,22 @@ func (p *Processor) EstablishPSA2(smContext *context.SMContext) {
 
 	bpMGR.AddingPSAState = context.EstablishingNewPSA
 
-	waitAllPfcpRsp(smContext, len(pendingUPFs), resChan, nil)
+	success := waitAllPfcpRsp(smContext, pendingUPFs, resChan, nil)
 	close(resChan)
-	// TODO: remove failed PSA2 path
-	logger.PduSessLog.Traceln("End of EstablishPSA2")
+	if success {
+		return nil
+	}
+
+	err := errors.New("could not establish additional PDU Session Anchor")
+	// TS 29.244 V17.10.0 §6.3.4.2 identifies the PFCP session to delete by
+	// its F-SEID. Roll back known new sessions if this phase did not modify
+	// any existing ones that could now reference the new forwarding rules.
+	if len(establishmentTargets) == pendingUPFs {
+		if rollbackErr := p.rollbackEstablishedPfcpSessions(smContext, establishmentTargets); rollbackErr != nil {
+			err = errors.Join(err, fmt.Errorf("roll back new PFCP sessions: %w", rollbackErr))
+		}
+	}
+	return err
 }
 
 func (p *Processor) EstablishULCL(smContext *context.SMContext) error {
@@ -131,7 +170,7 @@ func (p *Processor) EstablishULCL(smContext *context.SMContext) error {
 	activatingPath := bpMGR.ActivatingPath
 	ulcl := bpMGR.ULCL
 	resChan := make(chan SendPfcpResult)
-	pendingUPFs := []string{}
+	pendingUPFs := 0
 
 	// find updatedUPF in activatingPath
 	for curDPNode := activatingPath.FirstDPNode; curDPNode != nil; curDPNode = curDPNode.Next() {
@@ -140,8 +179,7 @@ func (p *Processor) EstablishULCL(smContext *context.SMContext) error {
 		if reflect.DeepEqual(ulcl.NodeID, curDPNode.UPF.NodeID) {
 			pfcpState := pfcpStateForTunnels(ulcl, curDPNode.UpLinkTunnel, curDPNode.DownLinkTunnel)
 
-			curDPNodeIP := ulcl.NodeID.ResolveNodeIdToIp().String()
-			pendingUPFs = append(pendingUPFs, curDPNodeIP)
+			pendingUPFs++
 			go p.modifyExistingPfcpSession(smContext, pfcpState, resChan, "")
 			break
 		}
@@ -150,19 +188,22 @@ func (p *Processor) EstablishULCL(smContext *context.SMContext) error {
 	bpMGR.AddingPSAState = context.EstablishingULCL
 	logger.PfcpLog.Info("[SMF] Establish ULCL msg has been send")
 
-	waitAllPfcpRsp(smContext, len(pendingUPFs), resChan, nil)
+	success := waitAllPfcpRsp(smContext, pendingUPFs, resChan, nil)
 	close(resChan)
+	if !success {
+		return errors.New("could not configure uplink classifier")
+	}
 	return nil
 }
 
-func (p *Processor) UpdatePSA2DownLink(smContext *context.SMContext) {
+func (p *Processor) UpdatePSA2DownLink(smContext *context.SMContext) error {
 	logger.PduSessLog.Traceln("In UpdatePSA2DownLink")
 
 	bpMGR := smContext.BPManager
 	ulcl := bpMGR.ULCL
 	activatingPath := bpMGR.ActivatingPath
 	resChan := make(chan SendPfcpResult)
-	pendingUPFs := []string{}
+	pendingUPFs := 0
 
 	for node := activatingPath.FirstDPNode; node != nil; node = node.Next() {
 		lastNode := node.Prev()
@@ -174,8 +215,7 @@ func (p *Processor) UpdatePSA2DownLink(smContext *context.SMContext) {
 				}
 				pfcpState := pfcpStateForTunnels(node.UPF, node.DownLinkTunnel)
 
-				curDPNodeIP := node.UPF.NodeID.ResolveNodeIdToIp().String()
-				pendingUPFs = append(pendingUPFs, curDPNodeIP)
+				pendingUPFs++
 				go p.modifyExistingPfcpSession(smContext, pfcpState, resChan, "")
 				logger.PfcpLog.Info("[SMF] Update PSA2 downlink msg has been send")
 				break
@@ -185,8 +225,12 @@ func (p *Processor) UpdatePSA2DownLink(smContext *context.SMContext) {
 
 	bpMGR.AddingPSAState = context.UpdatingPSA2DownLink
 
-	waitAllPfcpRsp(smContext, len(pendingUPFs), resChan, nil)
+	success := waitAllPfcpRsp(smContext, pendingUPFs, resChan, nil)
 	close(resChan)
+	if !success {
+		return errors.New("could not update additional PDU Session Anchor downlink")
+	}
+	return nil
 }
 
 func EstablishRANTunnelInfo(smContext *context.SMContext) {
@@ -233,13 +277,13 @@ func EstablishRANTunnelInfo(smContext *context.SMContext) {
 	anOuterHeaderCreation.Ipv4Address = defaultANUPFDLFAR.ForwardingParameters.OuterHeaderCreation.Ipv4Address
 }
 
-func (p *Processor) UpdateRANAndIUPFUpLink(smContext *context.SMContext) {
+func (p *Processor) UpdateRANAndIUPFUpLink(smContext *context.SMContext) error {
 	logger.PduSessLog.Traceln("In UpdateRANAndIUPFUpLink")
 	bpMGR := smContext.BPManager
 	activatingPath := bpMGR.ActivatingPath
 	ulcl := bpMGR.ULCL
 	resChan := make(chan SendPfcpResult)
-	pendingUPFs := []string{}
+	pendingUPFs := 0
 
 	for curDPNode := activatingPath.FirstDPNode; curDPNode != nil; curDPNode = curDPNode.Next() {
 		if reflect.DeepEqual(ulcl.NodeID, curDPNode.UPF.NodeID) {
@@ -252,18 +296,16 @@ func (p *Processor) UpdateRANAndIUPFUpLink(smContext *context.SMContext) {
 			}
 			pfcpState := pfcpStateForTunnels(curDPNode.UPF, curDPNode.UpLinkTunnel, curDPNode.DownLinkTunnel)
 
-			curDPNodeIP := curDPNode.UPF.NodeID.ResolveNodeIdToIp().String()
-			pendingUPFs = append(pendingUPFs, curDPNodeIP)
+			pendingUPFs++
 			go p.modifyExistingPfcpSession(smContext, pfcpState, resChan, "")
 		}
 	}
 
-	if len(pendingUPFs) > 0 {
-		bpMGR.AddingPSAState = context.UpdatingRANAndIUPFUpLink
-		waitAllPfcpRsp(smContext, len(pendingUPFs), resChan, nil)
-		close(resChan)
+	bpMGR.AddingPSAState = context.UpdatingRANAndIUPFUpLink
+	success := waitAllPfcpRsp(smContext, pendingUPFs, resChan, nil)
+	close(resChan)
+	if !success {
+		return errors.New("could not update access-side uplink for the additional PDU Session Anchor")
 	}
-	bpMGR.AddingPSAState = context.Finished
-	bpMGR.BPStatus = context.AddPSASuccess
-	logger.CtxLog.Infoln("[SMF] Add PSA success")
+	return nil
 }
