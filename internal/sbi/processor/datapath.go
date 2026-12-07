@@ -871,7 +871,6 @@ func (p *Processor) addULCLAfterModification(smContext *smf_context.SMContext) s
 				logger.PfcpLog.Error(err)
 				return smf_context.SessionUpdateFailed
 			}
-			smContext.BPManager.BPStatus = smf_context.AddingPSA
 		}
 	}
 
