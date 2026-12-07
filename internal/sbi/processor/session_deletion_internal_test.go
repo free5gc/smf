@@ -69,9 +69,10 @@ func TestSessionDeletionRetryLimitAndStopConditions(t *testing.T) {
 		sendErr error
 		cancel  bool
 		want    int
+		success bool
 	}{
 		{name: "three system failures", cause: ie.CauseSystemFailure, want: 3},
-		{name: "wrong session", cause: ie.CauseSessionContextNotFound, want: 1},
+		{name: "already absent", cause: ie.CauseSessionContextNotFound, want: 1, success: true},
 		{name: "transport timeout", sendErr: context.DeadlineExceeded, want: 3},
 		{name: "association canceled", cause: ie.CauseSystemFailure, cancel: true, want: 1},
 	} {
@@ -94,8 +95,13 @@ func TestSessionDeletionRetryLimitAndStopConditions(t *testing.T) {
 				},
 			}
 			rsp, err := sendSessionDeletion(ctx, client, &net.UDPAddr{}, 101, 201, time.Nanosecond)
-			require.Error(t, err)
-			require.Nil(t, rsp)
+			if tc.success {
+				require.NoError(t, err)
+				require.NotNil(t, rsp)
+			} else {
+				require.Error(t, err)
+				require.Nil(t, rsp)
+			}
 			require.Equal(t, tc.want, calls)
 			if tc.cancel {
 				require.ErrorIs(t, err, context.Canceled)

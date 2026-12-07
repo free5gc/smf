@@ -64,6 +64,13 @@ func (p *Processor) enforceSmPolicyUpdateResponse(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
+	// TS 23.502 V17.15.0, 4.3.4.2 steps 2-3: do not apply a late policy response
+	// once the SMF has started releasing the session's resources.
+	switch smContext.State() {
+	case smf_context.InActive, smf_context.InActivePending:
+		return
+	}
+
 	// The decision is enforced in any case, so that its other policies, e.g. the PCC rules it
 	// removes, apply even if some of its PCC rules fail again.
 	err := p.enforceSmPolicyDecision(smContext, decision)
