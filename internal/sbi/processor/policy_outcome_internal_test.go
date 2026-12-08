@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -17,9 +18,13 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/pkg/factory"
 )
 
-const policyAMFError = "amf-error"
+const (
+	policyAMFError      = "amf-error"
+	policyPartialUpdate = "partial"
+)
 
 // Keep a remote rule table independently of SMF memory: an applied update can
 // lose its reply. Only a confirmed deletion removes the simulated UPF session.
@@ -39,7 +44,7 @@ func (f *policyOutcomeClient) SendSessionModificationRequest(
 	defer f.mu.Unlock()
 	ip := addr.IP.String()
 	cause := ie.CauseRequestAccepted
-	if f.failure == "rejected" || f.failure == "partial" && ip == fteidTestPSA {
+	if f.failure == "rejected" || f.failure == policyPartialUpdate && ip == fteidTestPSA {
 		cause = ie.CauseRequestRejected
 	} else {
 		for _, rule := range req.RemovePDR {
@@ -97,10 +102,11 @@ func (f *policyOutcomeClient) SendSessionDeletionRequest(
 
 func TestSMPolicyUpdateNotifyRemoteOutcome(t *testing.T) {
 	for _, failure := range []string{
-		"rejected", "lost-reply", "malformed-reply", "partial", "delete-timeout", policyAMFError, "missing-session",
+		"rejected", "lost-reply", "malformed-reply", policyPartialUpdate, "delete-timeout", policyAMFError, "missing-session",
 	} {
 		t.Run(failure, func(t *testing.T) {
-			e, initial := newFTEIDTestEnv(t, nil, failure == "partial")
+			e, initial := newFTEIDTestEnv(t, nil, failure == policyPartialUpdate)
+			factory.SmfConfig.Configuration.T3592 = &factory.TimerValue{}
 			require.True(t, e.activate(t))
 			e.sm.SetState(smf_context.Active)
 			e.sm.UpCnxState = models.Smf_PDUSess_UpCnxState_ACTIVATED
@@ -173,9 +179,17 @@ func TestSMPolicyUpdateNotifyRemoteOutcome(t *testing.T) {
 			require.True(t, client.applied, "prove the UPF applied the new policy before losing the reply")
 			require.NotEqual(t, smf_context.Active, e.sm.State(),
 				"cannot advertise local rollback while the UPF may use the new rules")
+			switch failure {
+			case "lost-reply", "malformed-reply", "delete-timeout", policyAMFError:
+				require.Equal(t, smf_context.PFCPModification, e.sm.State())
+				require.Empty(t, client.deleted, "the background worker owns recovery")
+				require.Zero(t, amfCalls)
+				e.p.retryPendingCharging(t.Context(), time.Now())
+			}
 			require.Equal(t, seids, client.deleted, "release every UPF of this PDU session")
-			require.Equal(t, 1, amfCalls)
+			wantAMFCalls := 1
 			if failure == "delete-timeout" {
+				wantAMFCalls = 0
 				require.False(t, e.sm.PFCPReleaseDone)
 				for ip, seid := range seids {
 					require.Equal(t, seid, e.sm.PFCPContext[ip].RemoteSEID)
@@ -188,11 +202,12 @@ func TestSMPolicyUpdateNotifyRemoteOutcome(t *testing.T) {
 				}
 			}
 			if failure == policyAMFError {
-				require.Equal(t, smf_context.InActive, e.sm.State())
+				require.Equal(t, smf_context.InActivePending, e.sm.State())
 			}
+			require.Equal(t, wantAMFCalls, amfCalls)
 			require.Equal(t, http.StatusInternalServerError, invoke().Code,
 				"late policy retries must not revive a releasing session")
-			require.Equal(t, 1, amfCalls)
+			require.Equal(t, wantAMFCalls, amfCalls)
 		})
 	}
 }

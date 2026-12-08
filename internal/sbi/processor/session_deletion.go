@@ -20,6 +20,12 @@ const (
 	pfcpDeletionRetryDelay = time.Second
 )
 
+type pfcpSessionDeletionRejection uint8
+
+func (cause pfcpSessionDeletionRejection) Error() string {
+	return fmt.Sprintf("PFCP Session Deletion rejected with Cause %d", uint8(cause))
+}
+
 func (p *Processor) requestSessionDeletion(
 	ctx context.Context, upf *smf_context.UPF, localSEID, remoteSEID uint64,
 ) (*message.SessionDeletionResponse, error) {
@@ -67,7 +73,7 @@ func sendSessionDeletion(
 			if cause == ie.CauseRequestAccepted || cause == ie.CauseSessionContextNotFound {
 				return response, nil
 			}
-			err = fmt.Errorf("PFCP Session Deletion rejected with Cause %d", cause)
+			err = pfcpSessionDeletionRejection(cause)
 			retry = cause == ie.CauseSystemFailure
 		}
 		if !retry || attempt == maxPFCPDeletionAttempts {

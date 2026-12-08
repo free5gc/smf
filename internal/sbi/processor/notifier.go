@@ -188,11 +188,17 @@ func (p *Processor) enforceSmPolicyDecision(
 
 	if result := p.activateUPFSession(smContext, nil); !result.success {
 		if result.changed {
+			// The PFCP recovery worker owns the release if a modification
+			// already queued it. Keep the resources for that worker to release.
+			committed = true
+			if _, recovering := p.pfcpRecoveries.Load(smContext); recovering {
+				smContext.SetState(smf_context.PFCPModification)
+				return errPFCPPolicyUpdate
+			}
 			// TS 29.244 V17.10.0, 6.4: no response does not prove rejection.
 			// A local rollback cannot undo remote acceptance. This implementation
 			// releases this PDU session (TS 23.502 V17.15.0, 4.3.4.2 steps 1e-3b)
 			// when it cannot confirm that the prior policy is still active.
-			committed = true // The release below owns cleanup of these allocations.
 			if p.releaseSession(smContext) != smf_context.SessionReleaseSuccess {
 				smContext.Log.Warn("PFCP policy failure: session deletion is unconfirmed")
 			}

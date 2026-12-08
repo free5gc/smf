@@ -33,6 +33,7 @@ func (p *Processor) RemoveSMContextFromAllNF(smContext *smf_context.SMContext, s
 func (p *Processor) queueSMContextRelease(
 	smContext *smf_context.SMContext, sendNotification bool,
 ) *chargingReleaseContinuation {
+	p.pfcpRecoveries.Delete(smContext)
 	work := p.queueNFCleanup(smContext)
 	work.removalRequested = true
 	work.sendNotification = work.sendNotification || sendNotification
@@ -61,6 +62,20 @@ func (p *Processor) completeSMContextRelease(ctx context.Context, work *charging
 	if !work.removalRequested {
 		// UE/AMF completion will request removal later.
 		return
+	}
+	// TS 23.502 V17.15.0, 4.3.4.2 step 15: deregister the released
+	// PDU session at the UDM. A replacement can own the same session ID.
+	if work.deregisterUECM && smContext.UeCmRegistered &&
+		smf_context.GetSMContextById(smContext.Identifier, smContext.PDUSessionID) == smContext {
+		deregCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		problem, err := p.Consumer().UeCmDeregistrationContext(deregCtx, smContext)
+		cancel()
+		if problem != nil && problem.Cause != CONTEXT_NOT_FOUND {
+			err = fmt.Errorf("UDM UE context deregistration failed: %+v", problem)
+		}
+		if err != nil && work.scheduleCleanupRetry("UDM UE context deregistration", err) {
+			return
+		}
 	}
 	smContext.SetState(smf_context.InActive)
 
@@ -161,6 +176,7 @@ type chargingReleaseContinuation struct {
 	sendNotification   bool
 	removalScheduled   bool
 	pcfCleanupDone     bool
+	deregisterUECM     bool
 	retryAt            time.Time
 	cleanupRetries     int
 }
