@@ -586,7 +586,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
 				smContext.StopT3591()
 				if m.PTI == 0 {
-					p.failPolicyAllocation(smContext)
+					p.failPolicyAllocation(smContext, true)
 				}
 			}
 		}

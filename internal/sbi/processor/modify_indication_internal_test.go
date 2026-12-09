@@ -42,6 +42,7 @@ type modIndTestEnv struct {
 type modIndPFCPClient struct {
 	fakeActivePFCPClient
 	cause    uint8
+	err      error
 	requests chan *message.SessionModificationRequest
 }
 
@@ -49,6 +50,9 @@ func (f *modIndPFCPClient) SendSessionModificationRequest(
 	_ context.Context, request *message.SessionModificationRequest, _ *net.UDPAddr, localSEID uint64,
 ) (*message.SessionModificationResponse, error) {
 	f.requests <- request
+	if f.err != nil {
+		return nil, f.err
+	}
 	return message.NewSessionModificationResponse(0, 0, localSEID, request.Sequence(), 0, ie.NewCause(f.cause)), nil
 }
 

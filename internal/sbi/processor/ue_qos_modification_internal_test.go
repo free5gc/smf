@@ -547,7 +547,11 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 			c, _ := gin.CreateTestContext(recorder)
 			p.HandleSMPolicyUpdateNotify(c, models.Pcf_SMPolCtrl_SmPolicyNotification{SmPolicyDecision: &decision}, sm.Ref)
 			c.Writer.WriteHeaderNow()
-			require.Equal(t, http.StatusNoContent, recorder.Code)
+			if tc.pfcpCause == ie.CauseRequestAccepted {
+				require.Equal(t, http.StatusNoContent, recorder.Code)
+			} else {
+				require.Equal(t, http.StatusInternalServerError, recorder.Code)
+			}
 
 			if tc.pfcpCause == ie.CauseRequestAccepted {
 				require.Empty(t, reports, "AMF acknowledgement is not a resource allocation outcome")

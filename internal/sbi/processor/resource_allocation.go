@@ -59,10 +59,13 @@ func (p *Processor) lockPolicyUpdate(
 	}
 
 	previousState := sm.State()
-	if smf_context.GetSMContextByRef(sm.Ref) != sm ||
-		previousState == smf_context.InActive || previousState == smf_context.InActivePending || sm.PFCPReleaseDone {
+	if smf_context.GetSMContextByRef(sm.Ref) != sm {
 		unlock()
 		return nil, http.StatusNotFound
+	}
+	if previousState == smf_context.InActive || previousState == smf_context.InActivePending || sm.PFCPReleaseDone {
+		unlock()
+		return nil, http.StatusInternalServerError
 	}
 	allocation := preparePolicyAllocation(sm, decision)
 	sm.PendingPolicyAllocation = allocation
@@ -80,8 +83,11 @@ func (p *Processor) lockPolicyUpdate(
 
 // This is the user plane part of policy enforcement. For a PCF notification,
 // continue the resource allocation procedure after the PCC rules and N4 update
-// have succeeded. A returned policy can use the same N4 path.
-func (p *Processor) applyPolicyUpdateToUPF(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision) {
+// have succeeded. The caller handles confirmed rejection versus uncertain PFCP
+// outcomes before completing/reporting a failed allocation.
+func (p *Processor) applyPolicyUpdateToUPF(
+	sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) pfcpActivationResult {
 	allocation := sm.PendingPolicyAllocation
 	if allocation == nil || allocation.Decision != decision {
 		allocation = nil
@@ -95,9 +101,9 @@ func (p *Processor) applyPolicyUpdateToUPF(sm *smf_context.SMContext, decision *
 	}
 
 	sm.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
-	if success := p.ActivateUPFSession(sm, nil); !success && allocation != nil {
-		p.failPolicyAllocation(sm)
-		return
+	result := p.activateUPFSession(sm, nil)
+	if !result.success {
+		return result
 	}
 	sm.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
 	sm.PostRemoveDataPath()
@@ -105,9 +111,10 @@ func (p *Processor) applyPolicyUpdateToUPF(sm *smf_context.SMContext, decision *
 	if allocation != nil {
 		if err := p.requestPolicyAllocation(sm, allocation); err != nil {
 			sm.Log.Warnf("Request NG-RAN resources for PCC rules: %v", err)
-			p.failPolicyAllocation(sm)
+			p.failPolicyAllocation(sm, true)
 		}
 	}
+	return result
 }
 
 func preparePolicyAllocation(
@@ -254,7 +261,7 @@ func (p *Processor) requestPolicyAllocation(sm *smf_context.SMContext, allocatio
 	allocation.Timer = time.AfterFunc(policyAllocationTimeout, func() {
 		withPolicyAllocation(sm, allocation, func() {
 			if !allocation.RANComplete {
-				p.failPolicyAllocation(sm)
+				p.failPolicyAllocation(sm, true)
 			}
 		})
 	})
@@ -491,7 +498,7 @@ func (p *Processor) startPolicyAllocationT3591(
 			if sm.T3591 == timer {
 				sm.T3591 = nil
 				sm.Log.Warn("T3591 expired five times; abort policy modification")
-				p.failPolicyAllocation(sm)
+				p.failPolicyAllocation(sm, true)
 			}
 		})
 	})
@@ -510,7 +517,7 @@ func (p *Processor) completePolicyAllocationFromN1(sm *smf_context.SMContext) {
 
 // Report failures after restoring the previous policy so ruleStatus describes
 // the rules that remain active. Explicit RAN failures use the existing N2 reporter.
-func (p *Processor) failPolicyAllocation(sm *smf_context.SMContext) {
+func (p *Processor) failPolicyAllocation(sm *smf_context.SMContext, rollback bool) {
 	allocation := sm.PendingPolicyAllocation
 	if allocation == nil {
 		return
@@ -524,7 +531,7 @@ func (p *Processor) failPolicyAllocation(sm *smf_context.SMContext) {
 		allocation.Outcomes[id] = false
 		failed = append(failed, id)
 	}
-	p.finishPolicyAllocation(sm, true)
+	p.finishPolicyAllocation(sm, rollback)
 	if smf_context.GetSMContextByRef(sm.Ref) != sm || sm.PFCPReleaseDone ||
 		sm.State() == smf_context.InActive || sm.State() == smf_context.InActivePending {
 		return

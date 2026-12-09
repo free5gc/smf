@@ -398,6 +398,32 @@ func TestRuleReportResponseIsEnforced(t *testing.T) {
 	require.Len(t, pcf.received(), 1)
 }
 
+func TestRuleReportResponsePreservesSessionLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    smf_context.SMContextState
+		keepRule bool
+	}{
+		{"establishing", smf_context.ActivePending, false},
+		{"releasing", smf_context.InActivePending, true},
+		{"inactive", smf_context.InActive, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm, _ := newRuleReportTestSession(t)
+			sm.SetState(tc.state)
+			decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+				PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{ruleReportTestPccRule: nil},
+				QosDecs:  map[string]*models.Pcf_SMPolCtrl_QosData{ruleReportTestQosID: nil},
+			}
+
+			p.enforceSmPolicyUpdateResponse(sm.Ref, decision)
+
+			require.Equal(t, tc.keepRule, hasPccRule(sm, ruleReportTestPccRule))
+			require.Equal(t, tc.state, sm.State())
+		})
+	}
+}
+
 // An empty decision answered to a PCC rule report leaves the policies unchanged (TS 29.512
 // clause 4.2.4.2, NOTE 5).
 func TestRuleReportEmptyResponseKeepsPolicies(t *testing.T) {
