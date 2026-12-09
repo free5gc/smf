@@ -103,7 +103,7 @@ func TestOfflineChargingReportAllowsPolicyUpdate(t *testing.T) {
 	e.sm.SelectedCHFProfile = models.Nrf_NFDisc_NFProfile{
 		NfServices: []models.Nrf_NFDisc_NFService{{
 			ServiceInstanceId: "offline", ServiceName: models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING,
-			Scheme: "http", NfServiceStatus: "REGISTERED", ApiPrefix: chf.URL,
+			Scheme: "http", NfServiceStatus: "REGISTERED", IpEndPoints: testIPEndPoints(chf.URL),
 			Versions: []models.Nrf_NFMgmt_NFServiceVersion{{ApiVersionInUri: "v3", ApiFullVersion: "3.0.0"}},
 		}},
 	}
