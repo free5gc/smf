@@ -21,6 +21,7 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/nrf/NFDisc"
+	"github.com/free5gc/openapi/testutil"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/pkg/app"
 	"github.com/free5gc/util/nfheartbeat"
@@ -82,7 +83,7 @@ func TestNRFLifecycleOAuth(t *testing.T) {
 			tokenRequests := make(chan url.Values, 2)
 			authorizedCalls := make(chan string, 3)
 			registeredProfiles := make(chan models.Nrf_NFMgmt_NFProfile, 1)
-			nrf := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.Method {
 				case http.MethodPut:
@@ -128,14 +129,20 @@ func TestNRFLifecycleOAuth(t *testing.T) {
 				default:
 					w.WriteHeader(http.StatusMethodNotAllowed)
 				}
-			}))
-			nrf.EnableHTTP2 = true
-			nrf.StartTLS()
+			})
+			var nrf *httptest.Server
+			if enabled {
+				nrf = testutil.NewTLS(t).Server(t, handler)
+			} else {
+				nrf = httptest.NewUnstartedServer(handler)
+				nrf.EnableHTTP2 = true
+				nrf.StartTLS()
+			}
 			t.Cleanup(nrf.Close)
 
 			services := []models.Nrf_NFMgmt_NFService{{ServiceName: smf_context.ServiceNameNsmfCallback}}
 			self := &smf_context.SMFContext{
-				NfInstanceID: smfID, NrfUri: nrf.URL, NrfCertPem: certPath,
+				URIScheme: "https", NfInstanceID: smfID, NrfUri: nrf.URL, NrfCertPem: certPath,
 				NfProfile: smf_context.NFProfile{NFServices: &services, SMFInfo: &models.Nrf_NFMgmt_SmfInfo{}},
 			}
 			c, err := NewConsumer(&oauthLifecycleApp{self: self})

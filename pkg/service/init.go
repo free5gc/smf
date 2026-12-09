@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"runtime/debug"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/nrf/NFMgmt"
+	"github.com/free5gc/openapi/oauth"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/internal/sbi"
@@ -58,8 +61,25 @@ func NewApp(
 	ctx context.Context, cfg *factory.Config, tlsKeyLogPath string,
 	pfcpStart func(*SmfApp) error, pfcpTerminate func(),
 ) (*SmfApp, error) {
-	if err := openapi.ConfigureHTTP2Clients(
-		cfg.GetReadIdleTimeout(), cfg.GetPingTimeout(), cfg.GetTLSVerify(),
+	if cfg.GetTLSCAPath() != "" && cfg.Configuration.Sbi.Scheme != "https" {
+		return nil, fmt.Errorf("SBI mutual TLS requires sbi.scheme=https")
+	}
+	tlsOptions := openapi.HTTP2ClientTLSOptions{}
+	if cfg.GetTLSCAPath() != "" {
+		tlsOptions = openapi.HTTP2ClientTLSOptions{
+			CAFile: cfg.GetTLSCAPath(), CertFile: cfg.GetCertPemPath(), KeyFile: cfg.GetCertKeyPath(),
+			NRFURI: cfg.Configuration.NrfUri,
+		}
+		certificateID, err := oauth.NFInstanceIDFromCertificate(cfg.GetCertPemPath())
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(certificateID, cfg.GetNfInstanceId()) {
+			return nil, fmt.Errorf("SBI TLS certificate NF instance ID does not match the configured NF instance ID")
+		}
+	}
+	if err := openapi.ConfigureHTTP2ClientsWithTLS(
+		cfg.GetReadIdleTimeout(), cfg.GetPingTimeout(), tlsOptions, cfg.GetTLSVerify(),
 	); err != nil {
 		return nil, err
 	}
