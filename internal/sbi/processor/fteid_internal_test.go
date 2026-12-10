@@ -52,6 +52,7 @@ type upfRequest struct {
 	removePDR    []*ie.IE
 	createFAR    []*ie.IE
 	updateFAR    []*ie.IE
+	removeFAR    []*ie.IE
 	endpoints    []*ie.IE
 	createURR    []*ie.IE
 	queryURR     []*ie.IE
@@ -122,7 +123,7 @@ func (c *choosingUPF) SendSessionModificationRequest(
 	ies := append(c.created(addr.IP.String(), upfRequest{
 		upf: addr.IP.String(), createPDR: request.CreatePDR, createFAR: request.CreateFAR, updateFAR: request.UpdateFAR,
 		endpoints: request.CreateTrafficEndpoint, removePDR: request.RemovePDR, remoteSEID: request.SEID(),
-		createURR: request.CreateURR, queryURR: request.QueryURR,
+		createURR: request.CreateURR, queryURR: request.QueryURR, removeFAR: request.RemoveFAR,
 	}), ie.NewCause(ie.CauseRequestAccepted))
 	return message.NewSessionModificationResponse(0, 0, localSEID, request.Sequence(), 0, ies...), nil
 }
