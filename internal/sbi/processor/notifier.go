@@ -96,14 +96,25 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	decision := request.SmPolicyDecision
 	smContext := smf_context.GetSMContextByRef(smContextRef)
 
-	if smContext == nil {
-		logger.PduSessLog.Errorf("SMContext[%s] not found", smContextRef)
+	if smContext == nil || decision == nil {
+		logger.PduSessLog.Warnf("Invalid SM policy update for SMContext[%s]", smContextRef)
 		c.Status(http.StatusBadRequest)
 		return
 	}
 
-	smContext.SMLock.Lock()
-	defer smContext.SMLock.Unlock()
+	unlock, status := p.lockPolicyUpdate(c.Request, smContext, decision)
+	if unlock == nil {
+		if status == http.StatusInternalServerError {
+			problem := openapi.ProblemDetailsSystemFailure("SM context is not active")
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+			c.Header("Content-Type", "application/problem+json")
+			c.JSON(status, problem)
+		} else {
+			c.Status(status)
+		}
+		return
+	}
+	defer unlock()
 
 	if !smContext.CheckState(smf_context.Active) {
 		// TS 29.512 V17.18.0, 4.2.3.2: report an error when the notification cannot be processed.
@@ -184,9 +195,7 @@ func (p *Processor) enforceSmPolicyDecision(
 		return err
 	}
 
-	smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
-
-	if result := p.activateUPFSession(smContext, nil); !result.success {
+	if result := p.applyPolicyUpdateToUPF(smContext, decision); !result.success {
 		if result.changed {
 			// The PFCP recovery worker owns the release if a modification
 			// already queued it. Keep the resources for that worker to release.
@@ -210,13 +219,18 @@ func (p *Processor) enforceSmPolicyDecision(
 			if removeContext {
 				p.RemoveSMContextFromAllNF(smContext, false)
 			}
+			p.finishPolicyAllocation(smContext, false)
+		} else {
+			// A confirmed rejection preserved the remote rules. Restore local
+			// policy before reporting the remaining ACTIVE/INACTIVE rule status.
+			restorePolicy()
+			smContext.RetainPolicyRemovals(decision)
+			committed = true
+			p.failPolicyAllocation(smContext, false)
 		}
 		return errPFCPPolicyUpdate
 	}
 
-	smContext.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
-
-	smContext.PostRemoveDataPath()
 	committed = true
 
 	// TS 29.512 V17.18.0, 4.2.4.9: use the enforced decision's access network information trigger.
