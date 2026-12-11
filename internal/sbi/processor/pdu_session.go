@@ -1140,6 +1140,9 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			relatedBytes(body.BinaryDataN2SmInformation), smContext)
 		if err != nil {
 			smContext.Log.Errorf("Handle HandoverRequestAcknowledgeTransfer failed: %+v", err)
+			// The session is not handed over: a later COMPLETED must keep its
+			// downlink on the source.
+			smContext.HandoverTargetANTunnel = nil
 			smContext.SetState(smf_context.Active)
 			// TODO: Classify handover errors before mapping them to an HTTP response.
 			// Malformed NGAP input, missing local tunnel state, TEID exhaustion, and
@@ -1175,6 +1178,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				if createdIndirectForwarding {
 					smContext.RemoveIndirectForwardingTunnel()
 				}
+				smContext.HandoverTargetANTunnel = nil
 				smContext.SetState(smf_context.Active)
 				problemDetail := models.Smf_PDUSess_ExtProblemDetails{
 					Status: http.StatusInternalServerError,
@@ -1197,6 +1201,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// Wait till the state becomes Active again
 		// TODO: implement sleep wait in concurrent architecture
 
+		smContext.ApplyHandoverTargetANTunnel()
 		for _, dataPath := range tunnel.DataPathPool {
 			if dataPath.Activated {
 				ANUPF := dataPath.FirstDPNode
@@ -1207,8 +1212,9 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 		}
 
-		// remove indirect forwarding path
-		if smContext.DLForwardingType == smf_context.IndirectForwarding {
+		// Remove the indirect forwarding path, if there is one: a COMPLETED that
+		// the AMF repeats, or one that crosses a cancel, finds none.
+		if smContext.IndirectForwardingTunnel != nil {
 			indirectForwardingPDR := smContext.IndirectForwardingTunnel.FirstDPNode.GetUpLinkPDR()
 			indirectForwardingPDR.State = smf_context.RULE_REMOVE
 			indirectForwardingPDR.FAR.State = smf_context.RULE_REMOVE
@@ -1221,6 +1227,25 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		smContext.SetState(smf_context.PFCPModification)
 		smContext.HoState = models.Smf_PDUSess_HoState_COMPLETED
 		response.JsonData.HoState = models.Smf_PDUSess_HoState_COMPLETED
+	case models.Smf_PDUSess_HoState_CANCELLED: //nolint:misspell // the TS 29.502 HoState value
+		// Release what the preparation reserved for the target (TS 23.502
+		// 4.11.1.2.3 step 4b, TS 29.502 5.2.2.3.4.4). The AMF cancels every PDU
+		// session of the UE, so a session with no handover in progress gets the
+		// same answer.
+		smContext.Log.Traceln("In HoState_CANCELLED") //nolint:misspell
+		smContext.HandoverTargetANTunnel = nil
+		if smContext.IndirectForwardingTunnel != nil {
+			indirectForwardingPDR := smContext.IndirectForwardingTunnel.FirstDPNode.GetUpLinkPDR()
+			indirectForwardingPDR.State = smf_context.RULE_REMOVE
+			indirectForwardingPDR.FAR.State = smf_context.RULE_REMOVE
+			pdrList = append(pdrList, indirectForwardingPDR)
+			farList = append(farList, indirectForwardingPDR.FAR)
+			removeIndirectForwardingAfterSuccess = true
+			sendPFCPModification = true
+			smContext.SetState(smf_context.PFCPModification)
+		}
+		smContext.HoState = models.Smf_PDUSess_HoState_NONE
+		response.JsonData.HoState = models.Smf_PDUSess_HoState_CANCELLED //nolint:misspell
 	}
 
 	if smContextUpdateData.Cause == models.Smf_PDUSess_Cause_REL_DUE_TO_DUPLICATE_SESSION_ID {
@@ -1290,6 +1315,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			if handoverCommandAfterPFCP {
 				if n2Buf, err = smf_context.BuildHandoverCommandTransfer(smContext); err != nil {
 					smContext.Log.Errorf("Build HandoverCommandTransfer failed: %v", err)
+					smContext.HandoverTargetANTunnel = nil
 					problemDetail := models.Smf_PDUSess_ExtProblemDetails{
 						Status: http.StatusInternalServerError,
 						Cause:  "SYSTEM_FAILURE",
@@ -1318,6 +1344,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 			if createdIndirectForwarding {
 				smContext.RemoveIndirectForwardingTunnel()
+				smContext.HandoverTargetANTunnel = nil
 			}
 			smContext.SetState(smf_context.Active)
 			// It is just a template
