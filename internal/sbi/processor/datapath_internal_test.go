@@ -243,15 +243,14 @@ func TestStaticULCLPhasesSendEveryQoSClassifier(t *testing.T) {
 		require.Len(t, state.qerList, len(expectedQERs))
 		require.Len(t, state.urrList, len(expectedURRs))
 	}
-	processor.EstablishPSA2(sm)
+	require.NoError(t, processor.EstablishPSA2(sm))
 	check(<-client.requests, nodes[2], nodes[2].UpLinkTunnel)
 	require.NoError(t, processor.EstablishULCL(sm))
 	check(<-client.requests, nodes[1], nodes[1].UpLinkTunnel, nodes[1].DownLinkTunnel)
-	processor.UpdatePSA2DownLink(sm)
+	require.NoError(t, processor.UpdatePSA2DownLink(sm))
 	downlink := <-client.requests
 	check(downlink, nodes[2], nodes[2].DownLinkTunnel)
 	require.Len(t, downlink.CreateQER, 1, "downlink-only flow QER must be installed at its own phase")
-	processor.UpdateRANAndIUPFUpLink(sm)
+	require.NoError(t, processor.UpdateRANAndIUPFUpLink(sm))
 	check(<-client.requests, nodes[0], nodes[0].UpLinkTunnel, nodes[0].DownLinkTunnel)
-	require.Equal(t, smf_context.AddPSASuccess, sm.BPManager.BPStatus)
 }

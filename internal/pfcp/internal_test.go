@@ -1418,6 +1418,36 @@ func TestSendSessionDeletionRequestRequiresCause(t *testing.T) {
 	}
 }
 
+func TestSendSessionDeletionRequestWithZeroResponseSEID(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause uint8
+	}{
+		{"unknown session", ie.CauseSessionContextNotFound},
+		{"acceptance requires local SEID", ie.CauseRequestAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := startTestPfcpServer(t)
+			peer, done := startAssociationPeer(t, func(request message.Message) (message.Message, error) {
+				return message.NewSessionDeletionResponse(0, 0, 0, request.Sequence(), 0, ie.NewCause(tc.cause)), nil
+			})
+			response, err := s.SendSessionDeletionRequest(t.Context(),
+				message.NewSessionDeletionRequest(0, 0, 77, 0, 0), peer, 42)
+			if peerErr := <-done; peerErr != nil {
+				t.Fatalf("UPF peer error: %v", peerErr)
+			}
+			if tc.cause == ie.CauseSessionContextNotFound {
+				if err != nil {
+					t.Fatalf("SendSessionDeletionRequest(): %v", err)
+				}
+				assertCause(t, response.Cause, tc.cause)
+			} else if err == nil || !strings.Contains(err.Error(), "SEID") {
+				t.Fatalf("SendSessionDeletionRequest() error = %v, want SEID mismatch", err)
+			}
+		})
+	}
+}
+
 func TestSendSessionDeletionRequestCancelsTransaction(t *testing.T) {
 	s, _ := startTestPfcpServer(t)
 	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})

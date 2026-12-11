@@ -50,6 +50,9 @@ const (
 	// RELEASE_TRIGGER_DUPLICATE_SM_CONTEXT is the local release of an existing SM context when a new
 	// SM context create arrives for the same SUPI and PDU session ID.
 	RELEASE_TRIGGER_DUPLICATE_SM_CONTEXT = "duplicate_sm_context"
+	// RELEASE_TRIGGER_PFCP_POLICY_FAILURE is the SMF-initiated release when a PFCP modification for
+	// an SM policy update fails and the SMF cannot confirm the prior policy is still active.
+	RELEASE_TRIGGER_PFCP_POLICY_FAILURE = "pfcp_policy_failure"
 
 	// PFCP message types. Only requests the SMF sends are listed. Anything else is reported as other.
 	PFCP_MSG_HEARTBEAT             = "heartbeat"

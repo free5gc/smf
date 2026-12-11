@@ -31,6 +31,9 @@ type PFCPState struct {
 	urrList []*smf_context.URR
 }
 
+// Session clients return ordinary errors for known failures before sending.
+// Errors after a request may have reached the UPF wrap ErrPFCPOutcomeUnknown
+// from the context package, so callers do not retry them as unsent operations.
 type SessionEstablishmentPFCPClient interface {
 	SendSessionEstablishmentRequest(
 		context.Context, *goPfcpMessage.SessionEstablishmentRequest, *net.UDPAddr, uint64,
@@ -52,16 +55,37 @@ type SessionDeletionPFCPClient interface {
 type SendPfcpResult struct {
 	Status smf_context.PFCPSessionResponseStatus
 	Err    error
+	// Uncertain means the request may have changed the remote session.
+	Uncertain bool
+}
+
+type pfcpActivationResult struct {
+	success bool
+	changed bool
 }
 
 // ActivateUPFSession send all datapaths to UPFs and send result to UE
 // It returns after all PFCP response have been returned or timed out,
 // and before sending N1N2MessageTransfer request if it is needed.
+// The return value reports whether all required PFCP operations succeeded.
 func (p *Processor) ActivateUPFSession(
 	smContext *smf_context.SMContext,
 	notifyUeHander func(*smf_context.SMContext, bool),
-) {
+) bool {
+	return p.activateUPFSession(smContext, notifyUeHander).success
+}
+
+func (p *Processor) activateUPFSession(
+	smContext *smf_context.SMContext,
+	notifyUeHander func(*smf_context.SMContext, bool),
+) pfcpActivationResult {
 	smContext.Log.Traceln("In ActivateUPFSession")
+	if _, recovering := p.pfcpRecoveries.Load(smContext); recovering {
+		if notifyUeHander != nil {
+			notifyUeHander(smContext, false)
+		}
+		return pfcpActivationResult{}
+	}
 
 	pfcpPool := make(map[string]*PFCPState)
 
@@ -111,7 +135,7 @@ func (p *Processor) ActivateUPFSession(
 		}
 	}
 
-	success := p.sendInRounds(smContext, targets, func(ip string, pfcp *PFCPState, resChan chan SendPfcpResult) {
+	result := p.sendInRounds(smContext, targets, func(ip string, pfcp *PFCPState, resChan chan SendPfcpResult) {
 		if establishmentTargets[ip] != nil {
 			go p.establishPfcpSession(smContext, pfcp, resChan)
 		} else {
@@ -122,14 +146,15 @@ func (p *Processor) ActivateUPFSession(
 	// Initial PDU Session Establishment is atomic across every required UPF.
 	// Roll back only sessions created by this activation; never delete a
 	// pre-existing PFCP session that was merely being modified.
-	if !success && notifyUeHander != nil {
+	if !result.success && notifyUeHander != nil {
 		if err := p.rollbackEstablishedPfcpSessions(smContext, establishmentTargets); err != nil {
 			logger.PduSessLog.Errorf("rollback partially established PFCP sessions: %v", err)
 		}
 	}
 	if notifyUeHander != nil {
-		notifyUeHander(smContext, success)
+		notifyUeHander(smContext, result.success)
 	}
+	return result
 }
 
 // sendInRounds sends the request of each UPF of states with send, in rounds of
@@ -142,7 +167,8 @@ func (p *Processor) sendInRounds(
 	smContext *smf_context.SMContext,
 	states map[string]*PFCPState,
 	send func(ip string, state *PFCPState, resChan chan SendPfcpResult),
-) bool {
+) pfcpActivationResult {
+	result := pfcpActivationResult{success: true}
 	pending := maps.Clone(states)
 	for round := readyPfcpTargets(smContext, pending); len(round) != 0; round = readyPfcpTargets(smContext, pending) {
 		resChan := make(chan SendPfcpResult)
@@ -150,13 +176,22 @@ func (p *Processor) sendInRounds(
 			delete(pending, ip)
 			send(ip, state, resChan)
 		}
-		success := waitAllPfcpRsp(smContext, len(round), resChan, nil)
+		roundResult := collectPfcpResults(len(round), resChan)
+		result.changed = result.changed || roundResult.changed
 		close(resChan)
-		if !success {
-			return false
+		if !roundResult.success {
+			result.success = false
+			return result
 		}
 	}
-	return len(pending) == 0 && p.sendPeerPendingFARs(smContext, states)
+	if len(pending) != 0 {
+		result.success = false
+		return result
+	}
+	peerResult := p.sendPeerPendingFARs(smContext, states)
+	result.success = peerResult.success
+	result.changed = result.changed || peerResult.changed
+	return result
 }
 
 // readyPfcpTargets are the UPFs of pending whose uplink forwards to no tunnel
@@ -185,7 +220,9 @@ func readyPfcpTargets(
 
 // sendPeerPendingFARs updates each FAR that was sent buffering, now that the
 // UPF that it forwards to chose its F-TEID.
-func (p *Processor) sendPeerPendingFARs(smContext *smf_context.SMContext, states map[string]*PFCPState) bool {
+func (p *Processor) sendPeerPendingFARs(
+	smContext *smf_context.SMContext, states map[string]*PFCPState,
+) pfcpActivationResult {
 	resChan := make(chan SendPfcpResult)
 	sent := 0
 	for _, state := range states {
@@ -201,9 +238,9 @@ func (p *Processor) sendPeerPendingFARs(smContext *smf_context.SMContext, states
 			go p.modifyExistingPfcpSession(smContext, &PFCPState{upf: state.upf, farList: farList}, resChan, "")
 		}
 	}
-	success := waitAllPfcpRsp(smContext, sent, resChan, nil)
+	result := collectPfcpResults(sent, resChan)
 	close(resChan)
-	return success
+	return result
 }
 
 func (p *Processor) QueryReport(smContext *smf_context.SMContext, upf *smf_context.UPF,
@@ -238,12 +275,17 @@ func (p *Processor) establishPfcpSession(
 	fail := func(err error) {
 		logger.PduSessLog.Warnf("PFCP Session Establishment failed: %+v", err)
 		resCh <- SendPfcpResult{
-			Status: smf_context.SessionEstablishFailed,
-			Err:    err,
+			Status:    smf_context.SessionEstablishFailed,
+			Err:       err,
+			Uncertain: true,
 		}
 	}
 	if state == nil || state.upf == nil {
 		fail(fmt.Errorf("PFCP Session Establishment has no target UPF"))
+		return
+	}
+	if _, recovering := p.pfcpRecoveries.Load(smContext); recovering {
+		fail(errPFCPRecoveryPending)
 		return
 	}
 	associationContext, finishSessionWork, err := state.upf.BeginSessionWork()
@@ -261,7 +303,7 @@ func (p *Processor) establishPfcpSession(
 		return
 	}
 
-	request, err := pfcp_message.BuildSessionEstablishmentRequest(
+	request, changes, err := pfcp_message.PrepareSessionEstablishmentRequest(
 		state.upf.NodeID, nodeIPString, state.upf.UUID(), smContext,
 		state.pdrList, state.farList, state.barList, state.qerList, state.urrList,
 	)
@@ -281,35 +323,45 @@ func (p *Processor) establishPfcpSession(
 		sessionContext.LocalSEID,
 	)
 	if err != nil {
+		if uncertainSessionError(err) {
+			sessionContext.RuleStateError = err
+		}
 		fail(err)
 		return
 	}
 	if response == nil {
-		fail(fmt.Errorf("PFCP Session Establishment client returned a nil response"))
+		fail(uncertainPFCPResult(sessionContext, fmt.Errorf("PFCP Session Establishment client returned a nil response")))
 		return
 	}
 	if response.Cause == nil {
-		fail(fmt.Errorf("PFCP Session Establishment Response is missing Cause"))
+		fail(uncertainPFCPResult(sessionContext, fmt.Errorf("PFCP Session Establishment Response is missing Cause")))
 		return
 	}
 
 	cause, err := response.Cause.Cause()
 	if err != nil {
-		fail(fmt.Errorf("decode PFCP Session Establishment Cause: %w", err))
+		fail(uncertainPFCPResult(sessionContext, fmt.Errorf("decode PFCP Session Establishment Cause: %w", err)))
 		return
 	}
 	if cause != ie.CauseRequestAccepted {
+		if cause < 64 {
+			// TS 29.244 V17.10.0, 6.3.2.2 and 5.2.9: partial acceptance
+			// needs PSUCC. We advertise CPFunctionFeatures(0), not PSUCC,
+			// so an unexpected acceptance cannot be treated as rejection.
+			sessionContext.RuleStateError = fmt.Errorf("PFCP Session Establishment outcome requires recovery (Cause %d)", cause)
+		}
 		fail(fmt.Errorf("PFCP Session Establishment rejected with Cause %d", cause))
 		return
 	}
 
 	if response.UPFSEID == nil {
-		fail(fmt.Errorf("accepted PFCP Session Establishment Response is missing UP F-SEID"))
+		fail(uncertainPFCPResult(sessionContext,
+			fmt.Errorf("accepted PFCP Session Establishment Response is missing UP F-SEID")))
 		return
 	}
 	upfFSEID, err := response.UPFSEID.FSEID()
 	if err != nil {
-		fail(fmt.Errorf("decode PFCP Session Establishment UP F-SEID: %w", err))
+		fail(uncertainPFCPResult(sessionContext, fmt.Errorf("decode PFCP Session Establishment UP F-SEID: %w", err)))
 		return
 	}
 	// Store the UPF SEID as soon as an accepted response identifies the remote
@@ -317,16 +369,17 @@ func (p *Processor) establishPfcpSession(
 	// remote session must be deleted.
 	sessionContext.RemoteSEID = upfFSEID.SEID
 	if err = applyCreatedPDRs(response.CreatedPDR, request.CreatePDR, sessionContext, state.pdrList); err != nil {
-		fail(err)
+		fail(uncertainPFCPResult(sessionContext, err))
 		return
 	}
 	if err = applyCreatedTrafficEndpoints(
 		response.CreatedTrafficEndpoint, request.CreateTrafficEndpoint, sessionContext,
 	); err != nil {
-		fail(err)
+		fail(uncertainPFCPResult(sessionContext, err))
 		return
 	}
 
+	changes.Commit()
 	logger.PduSessLog.Infoln("Received PFCP Session Establishment Accepted Response")
 	resCh <- SendPfcpResult{Status: smf_context.SessionEstablishSuccess}
 }
@@ -538,6 +591,9 @@ func (p *Processor) sendSessionModificationRequest(
 	if state == nil || state.upf == nil {
 		return nil, fmt.Errorf("PFCP Session Modification has no target UPF")
 	}
+	if _, recovering := p.pfcpRecoveries.Load(smContext); recovering {
+		return nil, errPFCPRecoveryPending
+	}
 	associationContext, finishSessionWork, err := state.upf.BeginSessionWork()
 	if err != nil {
 		return nil, err
@@ -550,7 +606,7 @@ func (p *Processor) sendSessionModificationRequest(
 	if sessionContext == nil {
 		return nil, fmt.Errorf("PFCP session context for UPF %s does not exist", nodeIPString)
 	}
-	request, err := pfcp_message.BuildSessionModificationRequest(
+	request, changes, err := pfcp_message.PrepareSessionModificationRequest(
 		nodeIPString, state.upf.UUID(), smContext,
 		state.pdrList, state.farList, state.barList, state.qerList, state.urrList,
 	)
@@ -567,24 +623,52 @@ func (p *Processor) sendSessionModificationRequest(
 		sessionContext.LocalSEID,
 	)
 	if err != nil {
+		if uncertainSessionError(err) {
+			return nil, p.queuePFCPModificationRecovery(smContext, sessionContext, err)
+		}
 		return nil, err
 	}
-	if response == nil {
-		return nil, fmt.Errorf("PFCP Session Modification client returned a nil response")
+	if response == nil || response.Cause == nil {
+		return nil, p.queuePFCPModificationRecovery(smContext, sessionContext,
+			fmt.Errorf("PFCP Session Modification Response is missing Cause"))
 	}
-	if response.Cause != nil {
-		if cause, causeErr := response.Cause.Cause(); causeErr == nil && cause == ie.CauseRequestAccepted {
-			if err = applyCreatedPDRs(response.CreatedPDR, request.CreatePDR, sessionContext, state.pdrList); err != nil {
-				return nil, err
-			}
-			if err = applyCreatedTrafficEndpoints(
-				response.CreatedUpdatedTrafficEndpoint, request.CreateTrafficEndpoint, sessionContext,
-			); err != nil {
-				return nil, err
-			}
+	cause, err := response.Cause.Cause()
+	if err != nil {
+		return nil, p.queuePFCPModificationRecovery(smContext, sessionContext,
+			fmt.Errorf("decode PFCP Session Modification Cause: %w", err))
+	}
+	if cause == ie.CauseRequestAccepted {
+		if err = applyCreatedPDRs(response.CreatedPDR, request.CreatePDR, sessionContext, state.pdrList); err != nil {
+			return nil, p.queuePFCPModificationRecovery(smContext, sessionContext, err)
 		}
+		if err = applyCreatedTrafficEndpoints(
+			response.CreatedUpdatedTrafficEndpoint, request.CreateTrafficEndpoint, sessionContext,
+		); err != nil {
+			return nil, p.queuePFCPModificationRecovery(smContext, sessionContext, err)
+		}
+		changes.Commit()
+	} else if cause < 64 {
+		// TS 29.244 V17.10.0, 6.3.3.2 and 5.2.9: PSUCC is not
+		// negotiated; unexpected acceptance requires session recovery.
+		return nil, p.queuePFCPModificationRecovery(smContext, sessionContext,
+			fmt.Errorf("PFCP Session Modification outcome requires recovery (Cause %d)", cause))
 	}
 	return response, nil
+}
+
+// TS 29.244 V17.10.0, 6.4: timeouts and malformed responses do not prove
+// rejection. Our policy blocks fresh rule requests until session recovery.
+func uncertainSessionError(err error) bool {
+	if errors.Is(err, smf_context.ErrPFCPRequestNotSent) {
+		return false
+	}
+	return errors.Is(err, smf_context.ErrPFCPOutcomeUnknown) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
+}
+
+func uncertainPFCPResult(session *smf_context.PFCPSessionContext, err error) error {
+	session.RuleStateError = fmt.Errorf("PFCP rule state requires session recovery: %w", err)
+	return session.RuleStateError
 }
 
 func (p *Processor) modifyExistingPfcpSession(
@@ -597,21 +681,23 @@ func (p *Processor) modifyExistingPfcpSession(
 	response, err := p.sendSessionModificationRequest(smContext, state)
 	if err != nil {
 		logger.PduSessLog.Warnf("Sending PFCP Session Modification Request error: %+v", err)
-		resCh <- SendPfcpResult{Status: smf_context.SessionUpdateFailed, Err: err}
+		resCh <- SendPfcpResult{Status: smf_context.SessionUpdateFailed, Err: err, Uncertain: true}
 		return
 	}
 	if response.Cause == nil {
 		resCh <- SendPfcpResult{
-			Status: smf_context.SessionUpdateFailed,
-			Err:    fmt.Errorf("PFCP Session Modification Response is missing Cause"),
+			Status:    smf_context.SessionUpdateFailed,
+			Err:       fmt.Errorf("PFCP Session Modification Response is missing Cause"),
+			Uncertain: true,
 		}
 		return
 	}
 	cause, err := response.Cause.Cause()
 	if err != nil {
 		resCh <- SendPfcpResult{
-			Status: smf_context.SessionUpdateFailed,
-			Err:    fmt.Errorf("decode PFCP Session Modification Cause: %w", err),
+			Status:    smf_context.SessionUpdateFailed,
+			Err:       fmt.Errorf("decode PFCP Session Modification Cause: %w", err),
+			Uncertain: true,
 		}
 		return
 	}
@@ -619,6 +705,9 @@ func (p *Processor) modifyExistingPfcpSession(
 		resCh <- SendPfcpResult{
 			Status: smf_context.SessionUpdateFailed,
 			Err:    fmt.Errorf("PFCP Session Modification rejected with Cause %d", cause),
+			// TS 29.244 V17.10.0, 6.3.3.3: a rejection preserves the old
+			// rules. Partial acceptance or a missing session cannot establish that.
+			Uncertain: cause < ie.CauseRequestRejected || cause == ie.CauseSessionContextNotFound,
 		}
 		return
 	}
@@ -641,18 +730,22 @@ func waitAllPfcpRsp(
 	resChan <-chan SendPfcpResult,
 	notifyUeHander func(*smf_context.SMContext, bool),
 ) bool {
-	success := true
-	for i := 0; i < pfcpPoolLen; i++ {
-		res := <-resChan
-		if res.Status == smf_context.SessionEstablishFailed ||
-			res.Status == smf_context.SessionUpdateFailed {
-			success = false
-		}
-	}
+	result := collectPfcpResults(pfcpPoolLen, resChan)
 	if notifyUeHander != nil {
-		notifyUeHander(smContext, success)
+		notifyUeHander(smContext, result.success)
 	}
-	return success
+	return result.success
+}
+
+func collectPfcpResults(count int, results <-chan SendPfcpResult) pfcpActivationResult {
+	result := pfcpActivationResult{success: true}
+	for range count {
+		res := <-results
+		failed := res.Status == smf_context.SessionEstablishFailed || res.Status == smf_context.SessionUpdateFailed
+		result.success = result.success && !failed
+		result.changed = result.changed || !failed || res.Uncertain
+	}
+	return result
 }
 
 func (p *Processor) EstHandler(isDone <-chan struct{},
@@ -845,7 +938,7 @@ func (p *Processor) updateAnUpfPfcpSession(
 		states[anUPF.GetNodeIP()] = anState
 		if !p.sendInRounds(smContext, states, func(_ string, state *PFCPState, resChan chan SendPfcpResult) {
 			go p.modifyExistingPfcpSession(smContext, state, resChan, "")
-		}) {
+		}).success {
 			return smf_context.SessionUpdateFailed
 		}
 		return p.addULCLAfterModification(smContext)
@@ -878,7 +971,6 @@ func (p *Processor) addULCLAfterModification(smContext *smf_context.SMContext) s
 				logger.PfcpLog.Error(err)
 				return smf_context.SessionUpdateFailed
 			}
-			smContext.BPManager.BPStatus = smf_context.AddingPSA
 		}
 	}
 
@@ -946,11 +1038,7 @@ func (p *Processor) ReleaseTunnel(smContext *smf_context.SMContext) []SendPfcpRe
 		}
 		dataPath.DeactivateTunnelAndPDR(smContext)
 		for _, node := range targetNodes {
-			curUPFID, err := node.GetUPFID()
-			if err != nil {
-				logger.PduSessLog.Error(err)
-				continue
-			}
+			curUPFID := node.UPF.UUID()
 			if _, exist := deletedPfcpNode[curUPFID]; !exist {
 				go p.deletePfcpSession(node.UPF, smContext, resChan)
 				deletedPfcpNode[curUPFID] = true
@@ -1084,9 +1172,12 @@ func pfcpStateForTunnels(upf *smf_context.UPF, tunnels ...*smf_context.GTPTunnel
 // Match the operations encoded by BuildSessionModificationRequest. Established
 // UPFs with no pending operations need neither a request nor a response waiter.
 func (state *PFCPState) hasPendingChanges(c *smf_context.SMContext) bool {
+	session := c.PFCPContext[state.upf.NodeID.ResolveNodeIdToIp().String()]
+	if session != nil && session.RuleStateError != nil {
+		return true
+	}
 	pending := func(ruleState smf_context.RuleState) bool {
-		return ruleState == smf_context.RULE_INITIAL || ruleState == smf_context.RULE_UPDATE ||
-			ruleState == smf_context.RULE_REMOVE
+		return ruleState != smf_context.RULE_CREATE
 	}
 	for _, pdr := range state.pdrList {
 		if !pdr.Disabled && pending(pdr.State) {
@@ -1099,12 +1190,12 @@ func (state *PFCPState) hasPendingChanges(c *smf_context.SMContext) bool {
 		}
 	}
 	for _, bar := range state.barList {
-		if bar.State == smf_context.RULE_INITIAL {
+		if bar.State != smf_context.RULE_CREATE {
 			return true
 		}
 	}
 	for _, qer := range state.qerList {
-		if qer.State == smf_context.RULE_INITIAL {
+		if qer.State != smf_context.RULE_CREATE && qer.State != smf_context.RULE_REMOVE {
 			return true
 		}
 	}

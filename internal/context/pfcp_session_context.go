@@ -1,6 +1,7 @@
 package context
 
 import (
+	"errors"
 	"fmt"
 	"net"
 
@@ -9,6 +10,14 @@ import (
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 	"github.com/free5gc/smf/pkg/factory"
 )
+
+// ErrPFCPOutcomeUnknown marks failures after a rule request may have reached
+// the UPF. TS 29.244 V17.10.0, 6.4 does not make a lost response a rejection.
+var ErrPFCPOutcomeUnknown = errors.New("PFCP session request outcome is unknown")
+
+// ErrPFCPRequestNotSent identifies a failure before the request was queued.
+// It permits another attempt without claiming a remote operation succeeded.
+var ErrPFCPRequestNotSent = errors.New("PFCP request was not sent")
 
 type PFCPSessionResponseStatus int
 
@@ -29,8 +38,13 @@ type FSEID struct {
 type PFCPSessionContext struct {
 	PDRs       map[uint16]*PDR
 	NodeID     pfcptype.NodeID
+	UPF        *UPF
 	LocalSEID  uint64
 	RemoteSEID uint64
+	// TS 29.244 V17.10.0, 6.4: a lost response does not establish the remote
+	// outcome. Our policy is to stop new rule requests until session recovery;
+	// deletion remains available. Access is serialized with session work.
+	RuleStateError error
 	// The F-TEIDs that a UPF which allocates them chose, by the CHOOSE ID of
 	// the PDRs that asked for them (TS 29.244 5.5.3), or by the ID of the
 	// Traffic Endpoint that has it.
@@ -52,9 +66,12 @@ const (
 )
 
 // ForgetRemoteSession clears what belonged to the PFCP session at the UPF: its
-// SEID, the F-TEIDs that the UPF chose and its Traffic Endpoints.
+// SEID, the F-TEIDs that the UPF chose and its Traffic Endpoints. Recovery or
+// confirmed deletion also ends the old request uncertainty (TS 29.244
+// V17.10.0, 6.3.4.2-3); it does not confirm any pending rule operation.
 func (pfcpSessionContext *PFCPSessionContext) ForgetRemoteSession() {
 	pfcpSessionContext.RemoteSEID = 0
+	pfcpSessionContext.RuleStateError = nil
 	pfcpSessionContext.chosenFTEIDs = nil
 	pfcpSessionContext.trafficEndpoints = nil
 }
@@ -259,6 +276,7 @@ func (smContext *SMContext) AllocateLocalSEIDForUPPath(path UPPath) {
 			smContext.PFCPContext[NodeIDtoIP] = &PFCPSessionContext{
 				PDRs:      make(map[uint16]*PDR),
 				NodeID:    upNode.NodeID,
+				UPF:       upNode.UPF,
 				LocalSEID: allocatedSEID,
 			}
 
@@ -277,6 +295,7 @@ func (smContext *SMContext) AllocateLocalSEIDForDataPath(dataPath *DataPath) {
 			smContext.PFCPContext[NodeIDtoIP] = &PFCPSessionContext{
 				PDRs:      make(map[uint16]*PDR),
 				NodeID:    node.UPF.NodeID,
+				UPF:       node.UPF,
 				LocalSEID: allocatedSEID,
 			}
 

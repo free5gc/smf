@@ -14,6 +14,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/wmnsk/go-pfcp/message"
 
+	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/pkg/factory"
 )
@@ -375,16 +376,21 @@ func sendToRcvCh(
 // sendRequestAndWait sends one concrete go-pfcp request through the server-owned
 // transaction layer. Every caller supplies a context, so queueing, response
 // waiting, retransmission, and sequence ownership share one cancellation path.
+// TS 29.244 V17.10.0, 6.4: distinguish our known pre-queue failure from an
+// uncertain outcome after handoff, without changing original-packet retries.
 func (s *PfcpServer) sendRequestAndWait(
 	ctx context.Context,
 	request message.Message,
 	addr *net.UDPAddr,
 ) (message.Message, error) {
 	if s == nil || request == nil || !request.IsRequest() || addr == nil {
-		return nil, fmt.Errorf("send PFCP request: invalid request")
+		return nil, fmt.Errorf("%w: invalid request", smf_context.ErrPFCPRequestNotSent)
 	}
 	if ctx == nil {
-		return nil, fmt.Errorf("send PFCP request: nil context")
+		return nil, fmt.Errorf("%w: nil context", smf_context.ErrPFCPRequestNotSent)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", smf_context.ErrPFCPRequestNotSent, err)
 	}
 	responseChannel := make(chan RcvPfcpMsg, 1)
 	transmit := TransmitMessage{
@@ -392,9 +398,9 @@ func (s *PfcpServer) sendRequestAndWait(
 	}
 	select {
 	case <-s.stopCh:
-		return nil, fmt.Errorf("send PFCP request to %v: PFCP server is stopped", addr)
+		return nil, fmt.Errorf("%w: PFCP server is stopped", smf_context.ErrPFCPRequestNotSent)
 	case <-ctx.Done():
-		return nil, fmt.Errorf("send PFCP request to %v: %w", addr, ctx.Err())
+		return nil, fmt.Errorf("%w: %w", smf_context.ErrPFCPRequestNotSent, ctx.Err())
 	case s.txCh <- transmit:
 	}
 

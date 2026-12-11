@@ -142,6 +142,12 @@ func (s *nudmService) UeCmRegistration(smCtx *smf_context.SMContext) (
 }
 
 func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.ProblemDetails, error) {
+	return s.UeCmDeregistrationContext(context.Background(), smCtx)
+}
+
+func (s *nudmService) UeCmDeregistrationContext(ctx context.Context, smCtx *smf_context.SMContext) (
+	*models.ProblemDetails, error,
+) {
 	smfContext := s.consumer.Context()
 
 	uecmUri := util.SearchNFServiceUri(&smfContext.UDMProfile, models.Nrf_NFMgmt_ServiceName_NUDM_UECM)
@@ -150,10 +156,13 @@ func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.
 	}
 	client := s.getUEContextManagementClient(uecmUri)
 
-	ctx, pd, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
+	tokenCtx, pd, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
 		models.Nrf_NFMgmt_ServiceName_NUDM_UECM, models.Nrf_NFMgmt_NFType_UDM, smfContext.UDMProfile.NfInstanceId)
 	if err != nil {
 		return pd, err
+	}
+	if token := tokenCtx.Value(openapi.ContextOAuth2); token != nil {
+		ctx = context.WithValue(ctx, openapi.ContextOAuth2, token)
 	}
 
 	request := &UECM.SmfDeregistrationRequest{

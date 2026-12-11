@@ -648,7 +648,7 @@ func (p *Processor) dropChargingReports(sm *smf_context.SMContext, reason error)
 	sm.UrrReports = nil
 }
 
-// RunChargingRetries examines only work retained in this process, with a bounded retry budget.
+// RunChargingRetries handles outstanding charging and session release work.
 // Pending requests are not persisted or restored after restart.
 // Ordinary callers and retries serialize through the original session's SMLock.
 // A pass never waits for a slow session: each session runs in its own worker,
@@ -717,6 +717,10 @@ func (p *Processor) dispatchChargingRetries(ctx context.Context, now time.Time, 
 		collect(value.(*chargingReleaseContinuation).sm)
 		return true
 	})
+	p.pfcpRecoveries.Range(func(key, _ any) bool {
+		collect(key.(*smf_context.SMContext))
+		return true
+	})
 
 	slots := p.retrySlots()
 	for _, sm := range sessions {
@@ -764,6 +768,7 @@ func (p *Processor) retryChargingSession(ctx context.Context, sm *smf_context.SM
 		return
 	}
 	defer sm.SMLock.Unlock()
+	p.retryPFCPModificationRecovery(ctx, sm, now)
 	p.retryChargingWork(ctx, sm, now)
 	p.retryChargingRelease(ctx, sm, now)
 }
