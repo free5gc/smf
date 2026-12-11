@@ -18,11 +18,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/free5gc/openapi/testutil"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/pkg/factory"
 )
 
 func TestServiceOAuthAuthorization(t *testing.T) {
+	fixture := testutil.NewTLS(t)
+	fixture.Configure(t, "https://nrf.example")
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	nrfID, smfID := uuid.NewString(), uuid.NewString()
@@ -108,6 +111,7 @@ func TestServiceOAuthAuthorization(t *testing.T) {
 				request.Header.Set("Authorization", tt.scheme+" "+token)
 			}
 			response := httptest.NewRecorder()
+			request.TLS = fixture.ConnectionState()
 			router.ServeHTTP(response, request)
 			// The existing retrieve handler returns 501. Reaching it proves the
 			// real service route still validates tokens while Notify is exempt.

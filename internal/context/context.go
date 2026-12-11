@@ -25,6 +25,7 @@ func Init(config *factory.Config) {
 }
 
 type NFContext interface {
+	OAuth2Enabled() bool
 	AuthorizationCheck(token string, serviceName models.Nrf_NFMgmt_ServiceName) error
 }
 
@@ -390,4 +391,8 @@ func (c *SMFContext) AuthorizationCheck(token string, serviceName models.Nrf_NFM
 	return oauth.VerifyOAuth(token, string(serviceName), oauth.AudiencePolicy{
 		NFInstanceID: c.NfInstanceID, NFType: models.Nrf_NFMgmt_NFType_SMF,
 	}, c.NrfNfInstanceID, c.NrfCertPem)
+}
+
+func (c *SMFContext) OAuth2Enabled() bool {
+	return c.OAuth2Required
 }

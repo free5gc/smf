@@ -3,7 +3,6 @@ package processor
 import (
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -12,6 +11,7 @@ import (
 
 	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/openapi/testutil"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/sbi/consumer"
 	"github.com/free5gc/smf/pkg/app"
@@ -32,7 +32,8 @@ func TestDownlinkNotificationBindsAMFInstance(t *testing.T) {
 	})
 
 	tokenRequests := make(chan url.Values, 1)
-	nrf := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fixture := testutil.NewTLS(t)
+	nrf := fixture.Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			t.Errorf("parse token request: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
@@ -45,12 +46,10 @@ func TestDownlinkNotificationBindsAMFInstance(t *testing.T) {
 			t.Errorf("write token response: %v", err)
 		}
 	}))
-	nrf.EnableHTTP2 = true
-	nrf.StartTLS()
 	t.Cleanup(nrf.Close)
 
 	transferTokens := make(chan string, 1)
-	amf := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	amf := fixture.Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		transferTokens <- r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
@@ -59,10 +58,9 @@ func TestDownlinkNotificationBindsAMFInstance(t *testing.T) {
 			t.Errorf("write AMF response: %v", err)
 		}
 	}))
-	amf.EnableHTTP2 = true
-	amf.StartTLS()
 	t.Cleanup(amf.Close)
 
+	fixture.Configure(t, nrf.URL)
 	self.NfInstanceID, self.NrfUri, self.OAuth2Required = uuid.NewString(), nrf.URL, true
 	amfID := uuid.NewString()
 	smContext := &smf_context.SMContext{
