@@ -307,11 +307,13 @@ func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string
 	})
 }
 
-func (p *Processor) requestAMFToReleasePDUResources(
-	smContext *smf_context.SMContext,
-) (sendNotify bool, releaseContext bool) {
+func buildPDUResourceReleaseRequest(
+	smContext *smf_context.SMContext, includeN2 bool,
+) models.N1N2MessageTransferRequestBody {
 	n1n2Request := models.N1N2MessageTransferRequestBody{}
-	// TS 23.502 4.3.4.2 3b. Send Namf_Communication_N1N2MessageTransfer Request, SMF->AMF
+	// TS 23.502 V17.15.0, 4.3.4.2 step 3b: send a Release Command with
+	// the skip indication, and include N2 release when the UP connection is active.
+	// TS 24.501 V17.17.0, 6.3.3.2: report this network failure with cause #38.
 	n1n2Request.JsonData = &models.Amf_Comm_N1N2MessageTransferReqData{
 		PduSessionId: smContext.PDUSessionID,
 		SkipInd:      true,
@@ -326,7 +328,7 @@ func (p *Processor) requestAMFToReleasePDUResources(
 			N1MessageContent: &models.RefToBinaryData{ContentId: "GSM_NAS"},
 		}
 	}
-	if smContext.UpCnxState != models.Smf_PDUSess_UpCnxState_DEACTIVATED {
+	if includeN2 {
 		if buf, err := smf_context.BuildPDUSessionResourceReleaseCommandTransfer(smContext); err != nil {
 			logger.MainLog.Errorf("Build PDUSessionResourceReleaseCommandTransfer failed: %+v", err)
 		} else {
@@ -346,7 +348,14 @@ func (p *Processor) requestAMFToReleasePDUResources(
 			}
 		}
 	}
+	return n1n2Request
+}
 
+func (p *Processor) requestAMFToReleasePDUResources(
+	smContext *smf_context.SMContext,
+) (sendNotify bool, releaseContext bool) {
+	n1n2Request := buildPDUResourceReleaseRequest(smContext,
+		smContext.UpCnxState != models.Smf_PDUSess_UpCnxState_DEACTIVATED)
 	ctx, _, errToken := smf_context.GetSelf().GetTokenCtxForNFInstance(
 		models.Nrf_NFMgmt_ServiceName_NAMF_COMM, models.Nrf_NFMgmt_NFType_AMF, smContext.AMFProfile.NfInstanceId)
 	if errToken != nil {

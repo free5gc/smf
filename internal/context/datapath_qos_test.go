@@ -145,13 +145,15 @@ func qosUpdateRequests(t *testing.T, sm *smf_context.SMContext) map[string]*goPf
 		for _, far := range fars {
 			farList = append(farList, far)
 		}
-		request, err := pfcp_message.BuildSessionModificationRequest(ip, session.NodeID.ResolveNodeIdToIp().String(),
-			sm, pdrs, farList, nil, qers, nil)
+		request, changes, err := pfcp_message.PrepareSessionModificationRequest(
+			ip, session.NodeID.ResolveNodeIdToIp().String(), sm, pdrs, farList, nil, qers, nil)
 		require.NoError(t, err)
 		wire, err := request.Marshal()
 		require.NoError(t, err)
 		parsed, err := goPfcpMessage.ParseSessionModificationRequest(wire)
 		require.NoError(t, err)
+		// This helper models a successful activation, not just message preparation.
+		changes.Commit()
 		requests[ip] = parsed
 	}
 	return requests

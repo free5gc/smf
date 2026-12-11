@@ -47,7 +47,7 @@ func TestBuildSessionModificationRequestMapsUpdatesDirectly(t *testing.T) {
 	smContext.RegisterUrr(upfUUID, urr)
 	smContext.SetUrrState(upfUUID, urr.URRID, context.RULE_QUERY)
 
-	request, err := pfcp_message.BuildSessionModificationRequest(
+	request, changes, err := pfcp_message.PrepareSessionModificationRequest(
 		upfIP, upfUUID, smContext,
 		nil, []*context.FAR{far}, []*context.BAR{bar}, nil, []*context.URR{urr},
 	)
@@ -98,6 +98,11 @@ func TestBuildSessionModificationRequestMapsUpdatesDirectly(t *testing.T) {
 	queryChildren, err := parsed.QueryURR[0].QueryURR()
 	require.NoError(t, err)
 	requireIEUint32(t, findIE(t, queryChildren, ie.URRID), urr.URRID, (*ie.IE).URRID)
+	require.Equal(t, context.RULE_UPDATE, far.State)
+	require.Equal(t, context.RULE_QUERY, smContext.GetUrrState(upfUUID, urr.URRID))
+	require.Equal(t, context.RULE_INITIAL, bar.State)
+	changes.Commit()
+	require.Equal(t, context.RULE_CREATE, bar.State)
 	require.Equal(t, context.RULE_CREATE, far.State)
 	require.Equal(t, context.RULE_CREATE, smContext.GetUrrState(upfUUID, urr.URRID))
 }
