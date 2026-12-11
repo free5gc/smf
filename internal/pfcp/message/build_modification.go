@@ -135,7 +135,11 @@ func PrepareSessionModificationRequest(
 		case context.RULE_INITIAL:
 			ruleIE, err = newCreateFARIE(smContext.FARToSend(far))
 		case context.RULE_UPDATE:
-			ruleIE, err = newUpdateFARIE(smContext.FARToSend(far))
+			farToSend := smContext.FARToSend(far)
+			ruleIE, err = newUpdateFARIE(farToSend)
+			if parameters := farToSend.ForwardingParameters; parameters != nil && parameters.SendEndMarker {
+				changes.clearEndMarker(parameters)
+			}
 		case context.RULE_REMOVE:
 			ruleIE = ie.NewRemoveFAR(ie.NewFARID(far.FARID))
 		case context.RULE_CREATE:
