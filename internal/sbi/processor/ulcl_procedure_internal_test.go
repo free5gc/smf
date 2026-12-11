@@ -12,6 +12,7 @@ import (
 	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	business_metrics "github.com/free5gc/smf/internal/metrics/business"
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 	"github.com/free5gc/smf/pkg/factory"
 )
@@ -190,7 +191,8 @@ func TestULCLProcedureStopsOnPFCPRejection(t *testing.T) {
 					anchor := sm.PFCPContext["192.0.2.13"]
 					remoteSEID := anchor.RemoteSEID
 					require.NotZero(t, remoteSEID)
-					require.Equal(t, smf_context.SessionReleaseSuccess, processor.releaseSession(sm))
+					require.Equal(t, smf_context.SessionReleaseSuccess,
+						processor.releaseSession(sm, business_metrics.RELEASE_TRIGGER_AMF_REQUESTED))
 					var deleted []uint64
 					for len(client.deletes) != 0 {
 						deleted = append(deleted, <-client.deletes)

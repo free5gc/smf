@@ -13,6 +13,7 @@ import (
 	"github.com/free5gc/openapi/smf/EvtExpos"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	business_metrics "github.com/free5gc/smf/internal/metrics/business"
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
 )
@@ -199,7 +200,8 @@ func (p *Processor) enforceSmPolicyDecision(
 			// A local rollback cannot undo remote acceptance. This implementation
 			// releases this PDU session (TS 23.502 V17.15.0, 4.3.4.2 steps 1e-3b)
 			// when it cannot confirm that the prior policy is still active.
-			if p.releaseSession(smContext) != smf_context.SessionReleaseSuccess {
+			status := p.releaseSession(smContext, business_metrics.RELEASE_TRIGGER_PFCP_POLICY_FAILURE)
+			if status != smf_context.SessionReleaseSuccess {
 				smContext.Log.Warn("PFCP policy failure: session deletion is unconfirmed")
 			}
 			smContext.SetState(smf_context.InActive)

@@ -10,14 +10,17 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	business_metrics "github.com/free5gc/smf/internal/metrics/business"
 )
 
 var errPFCPRecoveryPending = errors.New("PDU session release is pending after uncertain PFCP modification")
 
 type pfcpModificationRecovery struct {
 	n4Released bool
-	retryAt    time.Time
-	attempts   int
+	// n4FailureCounted keeps retries of the N4 deletion from counting the same failure again.
+	n4FailureCounted bool
+	retryAt          time.Time
+	attempts         int
 }
 
 // TS 29.244 V17.10.0, 6.4 leaves recovery after an unsuccessful transfer to
@@ -64,8 +67,14 @@ func (p *Processor) releaseAfterUncertainModification(
 		// TS 23.502 V17.15.0, 4.3.4.2 steps 2a and 2b: release the N4
 		// resources and collect the final reports before AMF-side release.
 		if err := p.releaseUncertainN4Sessions(ctx, sm); err != nil {
+			if !work.n4FailureCounted {
+				work.n4FailureCounted = true
+				business_metrics.IncrPduSessionReleaseFailure(
+					business_metrics.RELEASE_TRIGGER_PFCP_OUTCOME_UNKNOWN, business_metrics.RELEASE_PFCP_DELETION_FAILURE)
+			}
 			return err
 		}
+		business_metrics.IncrPduSessionReleaseSuccess(business_metrics.RELEASE_TRIGGER_PFCP_OUTCOME_UNKNOWN)
 		for _, path := range sm.Tunnel.DataPathPool {
 			path.DeactivateTunnelAndPDR(sm)
 		}

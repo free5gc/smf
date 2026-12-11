@@ -17,6 +17,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	business_metrics "github.com/free5gc/smf/internal/metrics/business"
 	pfcp_message "github.com/free5gc/smf/internal/pfcp/message"
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 )
@@ -757,6 +758,7 @@ func (p *Processor) EstHandler(isDone <-chan struct{},
 	if success {
 		p.sendPDUSessionEstablishmentAccept(smContext)
 	} else {
+		business_metrics.IncrPduSessionEstablishmentFailure(business_metrics.ESTABLISHMENT_PFCP_FAILURE)
 		// TODO: set appropriate 5GSM cause according to PFCP cause value
 		p.sendPDUSessionEstablishmentReject(smContext, nasie.Cause5GSM_NwFailure)
 	}
@@ -818,6 +820,7 @@ func (p *Processor) sendPDUSessionEstablishmentAccept(
 	smNasBuf, err := smf_context.BuildGSMPDUSessionEstablishmentAccept(smContext)
 	if err != nil {
 		logger.PduSessLog.Errorf("Build GSM PDUSessionEstablishmentAccept failed: %s", err)
+		business_metrics.IncrPduSessionEstablishmentFailure(business_metrics.ESTABLISHMENT_ACCEPT_BUILD_FAILURE)
 		p.releaseFailedEstablishment(smContext, true)
 		return
 	}
@@ -825,6 +828,7 @@ func (p *Processor) sendPDUSessionEstablishmentAccept(
 	n2Pdu, err := smf_context.BuildPDUSessionResourceSetupRequestTransfer(smContext)
 	if err != nil {
 		logger.PduSessLog.Errorf("Build PDUSessionResourceSetupRequestTransfer failed: %s", err)
+		business_metrics.IncrPduSessionEstablishmentFailure(business_metrics.ESTABLISHMENT_ACCEPT_BUILD_FAILURE)
 		p.releaseFailedEstablishment(smContext, true)
 		return
 	}
@@ -858,6 +862,7 @@ func (p *Processor) sendPDUSessionEstablishmentAccept(
 		models.Nrf_NFMgmt_ServiceName_NAMF_COMM, models.Nrf_NFMgmt_NFType_AMF, smContext.AMFProfile.NfInstanceId)
 	if err != nil {
 		logger.PduSessLog.Warnf("Get NAMF_COMM context failed: %s", err)
+		business_metrics.IncrPduSessionEstablishmentFailure(business_metrics.ESTABLISHMENT_AMF_TOKEN_FAILURE)
 		p.releaseFailedEstablishment(smContext, true)
 		return
 	}
@@ -866,6 +871,7 @@ func (p *Processor) sendPDUSessionEstablishmentAccept(
 		N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
 	if err != nil || rspData == nil {
 		logger.ConsumerLog.Warnf("N1N2MessageTransfer for sendPDUSessionEstablishmentAccept failed: %+v", err)
+		business_metrics.IncrPduSessionEstablishmentFailure(business_metrics.ESTABLISHMENT_N1N2_FAILURE)
 		// TS 29.518 clause 5.2.2.3.1.2: on INVALID_SM_CONTEXT the SMF shall remove
 		// the SM Context and shall not send SMContextStatusNotification. Other
 		// failures do not tell whether the AMF delivered the Accept.
@@ -876,6 +882,7 @@ func (p *Processor) sendPDUSessionEstablishmentAccept(
 	}
 
 	smContext.SetState(smf_context.Active)
+	business_metrics.IncrPduSessionEstablishmentSuccess()
 
 	if rspData.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
 		logger.PduSessLog.Warnf("%v", rspData.Cause)
