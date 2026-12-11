@@ -8,6 +8,7 @@ import (
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
+	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
 )
 
@@ -38,6 +39,14 @@ func (s *Server) getCallbackRoutes() []Route {
 			IsNotification: true,
 		},
 		{
+			Name:    "N1N2TransferFailureNotification",
+			Method:  http.MethodPost,
+			Pattern: "/n1n2-failures/:smContextRef",
+			APIFunc: s.HTTPN1N2TransferFailureNotification,
+			// TS 29.518 6.1.5.6: Namf_Communication N1N2 transfer failure Notify.
+			IsNotification: true,
+		},
+		{
 			Name:    "ChargingNotification",
 			Method:  http.MethodPost,
 			Pattern: "/:notifyUri",
@@ -46,6 +55,44 @@ func (s *Server) getCallbackRoutes() []Route {
 			IsNotification: true,
 		},
 	}
+}
+
+func (s *Server) HTTPN1N2TransferFailureNotification(c *gin.Context) {
+	var notification models.Amf_Comm_N1N2MsgTxfrFailureNotification
+	requestBody, err := c.GetRawData()
+	if err == nil {
+		err = openapi.Deserialize(&notification, requestBody, c.ContentType())
+	}
+	if err != nil || notification.Cause == "" || notification.N1n2MsgDataUri == "" {
+		detail := "cause and n1n2MsgDataUri are required"
+		if err != nil {
+			detail = err.Error()
+		}
+		logger.PduSessLog.Warnf("N1N2 transfer failure notification: %s", detail)
+		c.JSON(http.StatusBadRequest, models.ProblemDetails{
+			Status: http.StatusBadRequest,
+			Cause:  "MANDATORY_IE_MISSING",
+			Detail: detail,
+		})
+		return
+	}
+
+	smContextRef := c.Param("smContextRef")
+	if smf_context.GetSMContextByRef(smContextRef) == nil {
+		logger.PduSessLog.Warnf("N1N2 transfer failure notification for unknown SM context[%s]", smContextRef)
+		c.JSON(http.StatusNotFound, models.ProblemDetails{
+			Status: http.StatusNotFound,
+			Cause:  "CONTEXT_NOT_FOUND",
+			Detail: "SM context not found",
+		})
+		return
+	}
+
+	logger.PduSessLog.Warnf(
+		"N1N2 transfer failed for SM context[%s]: cause[%s], N1N2 message[%s]",
+		smContextRef, notification.Cause, notification.N1n2MsgDataUri,
+	)
+	c.Status(http.StatusNoContent)
 }
 
 // SubscriptionsPost -

@@ -91,6 +91,14 @@ func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
 		{"AMF event", "/amf-events/" + session.Ref, &models.Amf_EvtExpos_AmfEventNotification{
 			NotifyCorrelationId: session.Ref,
 		}, http.StatusNoContent},
+		{
+			"N1N2 transfer failure", "/n1n2-failures/" + session.Ref,
+			&models.Amf_Comm_N1N2MsgTxfrFailureNotification{
+				Cause:          models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING,
+				N1n2MsgDataUri: "http://amf.example/namf-comm/v1/ue-contexts/ue/n1-n2-messages/1",
+			},
+			http.StatusNoContent,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body, err := json.Marshal(tt.body)
@@ -105,6 +113,37 @@ func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
 				require.Contains(t, session.SessionRules, "notify-rule")
 				require.Equal(t, "2 Mbps", session.SessionRules["notify-rule"].AuthSessAmbr.Downlink)
 			}
+		})
+	}
+}
+
+func TestN1N2TransferFailureNotificationRejectsInvalidRequests(t *testing.T) {
+	router := gin.New()
+	mountCallbackRoutes(router, &Server{}, smf_context.GetSelf())
+
+	validNotification := &models.Amf_Comm_N1N2MsgTxfrFailureNotification{
+		Cause:          models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING,
+		N1n2MsgDataUri: "http://amf.example/namf-comm/v1/ue-contexts/ue/n1-n2-messages/1",
+	}
+	testCases := []struct {
+		name string
+		ref  string
+		body any
+		want int
+	}{
+		{"missing mandatory IE", "missing", map[string]string{}, http.StatusBadRequest},
+		{"unknown SM context", "missing", validNotification, http.StatusNotFound},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			body, err := json.Marshal(testCase.body)
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+				factory.SmfCallbackUriPrefix+"/n1n2-failures/"+testCase.ref, bytes.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			require.Equal(t, testCase.want, response.Code, response.Body.String())
 		})
 	}
 }
