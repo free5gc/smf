@@ -3,7 +3,9 @@ package consumer
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
+	"time"
 
 	"github.com/pkg/errors"
 
@@ -140,6 +142,12 @@ func (s *nudmService) UeCmRegistration(smCtx *smf_context.SMContext) (
 }
 
 func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.ProblemDetails, error) {
+	return s.UeCmDeregistrationContext(context.Background(), smCtx)
+}
+
+func (s *nudmService) UeCmDeregistrationContext(ctx context.Context, smCtx *smf_context.SMContext) (
+	*models.ProblemDetails, error,
+) {
 	smfContext := s.consumer.Context()
 
 	uecmUri := util.SearchNFServiceUri(&smfContext.UDMProfile, models.Nrf_NFMgmt_ServiceName_NUDM_UECM)
@@ -148,10 +156,13 @@ func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.
 	}
 	client := s.getUEContextManagementClient(uecmUri)
 
-	ctx, pd, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
+	tokenCtx, pd, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
 		models.Nrf_NFMgmt_ServiceName_NUDM_UECM, models.Nrf_NFMgmt_NFType_UDM, smfContext.UDMProfile.NfInstanceId)
 	if err != nil {
 		return pd, err
+	}
+	if token := tokenCtx.Value(openapi.ContextOAuth2); token != nil {
+		ctx = context.WithValue(ctx, openapi.ContextOAuth2, token)
 	}
 
 	request := &UECM.SmfDeregistrationRequest{
@@ -259,7 +270,13 @@ func (s *nudmService) Subscribe(ctx context.Context, smCtx *smf_context.SMContex
 func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 	*models.ProblemDetails, error,
 ) {
-	ctx, _, err := s.consumer.Context().GetTokenCtxForNFInstance(
+	return s.UnSubscribeContext(context.Background(), smCtx)
+}
+
+func (s *nudmService) UnSubscribeContext(parent context.Context, smCtx *smf_context.SMContext) (
+	*models.ProblemDetails, error,
+) {
+	tokenCtx, _, err := s.consumer.Context().GetTokenCtxForNFInstance(
 		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFType_UDM,
 		s.consumer.Context().UDMProfile.NfInstanceId)
 	if err != nil {
@@ -282,13 +299,24 @@ func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 			SubscriptionId: &subscriptionId,
 		}
 
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		if token := tokenCtx.Value(openapi.ContextOAuth2); token != nil {
+			ctx = context.WithValue(ctx, openapi.ContextOAuth2, token)
+		}
 		_, localErr := client.SubscriptionDeletionApi.Unsubscribe(ctx, request)
+		if apiError, ok := localErr.(openapi.GenericOpenAPIError); ok && apiError.ErrorStatus == http.StatusNotFound {
+			localErr = nil // Already deleted by an earlier attempt whose reply was lost.
+		}
 
 		switch err := localErr.(type) {
 		case openapi.GenericOpenAPIError:
 			switch errModel := err.Model().(type) {
 			case SDM.UnsubscribeError:
-				return errModel.ProblemDetails, nil
+				if errModel.ProblemDetails != nil {
+					return errModel.ProblemDetails, nil
+				}
+				return nil, fmt.Errorf("SDM unsubscription failed: %w", err)
 			case error:
 				return openapi.ProblemDetailsSystemFailure(errModel.Error()), nil
 			default:

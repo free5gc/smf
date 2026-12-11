@@ -150,6 +150,8 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 	if smPolicyDecision.PccRules == nil {
 		smPolicyDecision.PccRules = map[string]*models.Pcf_SMPolCtrl_PccRule{}
 	}
+	smCtx.RecordSmPolicyDecision(smPolicyDecision)
+	p.reportAccessNetworkInfo(smCtx, smPolicyDecision)
 
 	// Update SessionRule from decision
 	if errApplySessionRules := smCtx.ApplySessionRules(smPolicyDecision); errApplySessionRules != nil {
@@ -158,6 +160,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 
 	if errApplyPccRules := smCtx.ApplyPccRules(smPolicyDecision); errApplyPccRules != nil {
 		smCtx.Log.Errorf("apply sm policy decision error: %+v", errApplyPccRules)
+		p.reportApplyPccRulesFailure(smCtx, errApplyPccRules)
 	}
 
 	authQoSRules := []nasie.QosRule{}

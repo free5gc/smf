@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"github.com/free5gc/openapi/amf/Comm"
+	AmfEvtExpos "github.com/free5gc/openapi/amf/EvtExpos"
 	"github.com/free5gc/openapi/chf/ConvCharging"
 	"github.com/free5gc/openapi/nrf/NFDisc"
 	"github.com/free5gc/openapi/nrf/NFMgmt"
@@ -43,6 +44,7 @@ func NewConsumer(smf app.App) (*Consumer, error) {
 	c.namfService = &namfService{
 		consumer:             c,
 		CommunicationClients: make(map[string]*Comm.APIClient),
+		EventExposureClients: make(map[string]*AmfEvtExpos.APIClient),
 	}
 
 	c.nchfService = &nchfService{

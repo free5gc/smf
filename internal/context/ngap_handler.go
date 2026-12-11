@@ -89,6 +89,16 @@ func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) err
 	for _, qos := range ctx.AdditionalQosFlows {
 		qos.State = QoSFlowSet
 	}
+	if failedList := resourceSetupResponseTransfer.QosFlowFailedToSetupList; failedList != nil {
+		for _, item := range failedList.List {
+			qfi := uint8(item.QosFlowIdentifier.Value)
+			logger.PduSessLog.Warnf("PDU Session Resource Setup QFI[%d] %s", qfi, strNgapCause(item.Cause))
+			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
+				qosFlow.State = QoSFlowUnset
+			}
+			ctx.recordFailedQosFlow(qfi, false)
+		}
+	}
 	return nil
 }
 
@@ -113,6 +123,7 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 			qfi := uint8(item.QosFlowIdentifier.Value)
 			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
 				qosFlow.State = QoSFlowSet
+				qosFlow.previousQoSProfile = nil
 			} else {
 				logger.PduSessLog.Warnf("PDU Session Resource Modify QFI[%d] not found in AdditionalQosFlows", qfi)
 			}
@@ -125,14 +136,50 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 			logger.PduSessLog.Warnf("PDU Session Resource Modify QFI[%d] %s",
 				qfi, strNgapCause(item.Cause))
 
+			modification := false
 			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
-				qosFlow.State = QoSFlowUnset
+				// An established QoS flow whose modification failed is kept by the AN with its
+				// previous parameters, so they are restored (TS 29.512 clause 4.2.4.15).
+				if modification = qosFlow.State == QoSFlowToBeModify; modification {
+					ctx.restoreQosFlow(qosFlow)
+				} else {
+					qosFlow.State = QoSFlowUnset
+				}
 			} else {
 				logger.PduSessLog.Warnf("PDU Session Resource Modify QFI[%d] not found in AdditionalQosFlows", qfi)
 			}
+			ctx.recordFailedQosFlow(qfi, modification)
 		}
 	}
 
+	return nil
+}
+
+// HandlePDUSessionResourceModifyUnsuccessfulTransfer handles the rejection by the AN of a whole PDU
+// session resource modification (TS 38.413 clause 8.2.3.3). None of the QoS flows of the PDU
+// Session Resource Modify Request, selected as BuildPDUSessionResourceModifyRequestTransfer does,
+// is added or modified: an established QoS flow is kept by the AN with its previous parameters,
+// which are restored, and a new QoS flow is not set up (TS 38.413 clause 8.2.3.2).
+func HandlePDUSessionResourceModifyUnsuccessfulTransfer(b []byte, ctx *SMContext) error {
+	resourceModifyUnsuccessfulTransfer := ngapie.PDUSessionResourceModifyUnsuccessfulTransfer{}
+
+	// The AN rejected the modification whatever the transfer holds.
+	for qfi, qosFlow := range ctx.AdditionalQosFlows {
+		switch qosFlow.State {
+		case QoSFlowToBeModify:
+			ctx.restoreQosFlow(qosFlow)
+			ctx.recordFailedQosFlow(qfi, true)
+		case QoSFlowUnset:
+			ctx.recordFailedQosFlow(qfi, false)
+		}
+	}
+
+	if err := ngapie.UnmarshalBinary(b, &resourceModifyUnsuccessfulTransfer); err != nil {
+		return err
+	}
+	if cause := resourceModifyUnsuccessfulTransfer.Cause; cause != nil {
+		logger.PduSessLog.Warnf("PDU Session Resource Modify Unsuccessful: %s", strNgapCause(cause))
+	}
 	return nil
 }
 

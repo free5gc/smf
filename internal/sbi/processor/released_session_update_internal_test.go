@@ -82,6 +82,7 @@ func newReleasedTestEnv(t *testing.T) *releasedTestEnv {
 
 	client := &tiPFCPClient{requests: make(chan *message.SessionModificationRequest, 4)}
 	p := newEventExposureProcessor(t)
+	startChargingWorker(t, p)
 	p.SetActivePFCPClient(client)
 	return &releasedTestEnv{p: p, sm: sm, pfcp: client}
 }

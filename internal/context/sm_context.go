@@ -132,6 +132,14 @@ type SMContext struct {
 	DnnConfiguration models.Udm_SDM_DnnConfiguration
 
 	SMPolicyID string
+	// Npcf_SMPolicyControl features negotiated with the PCF
+	SmPolicySuppFeat string
+	// AN_INFO policy control request trigger provisioned by the PCF
+	AnInfoTriggerSet bool
+	// Access network information reports waiting for the AMF to notify the missing information
+	pendingAccessNetworkInfo []*PendingAccessNetworkInfo
+	// Time the UE location (UeLocation) was received, see UpdateAccessNetworkInfo
+	ueLocationReceivedAt time.Time
 
 	// Handover related
 	DLForwardingType         DLForwardingType
@@ -195,6 +203,11 @@ type SMContext struct {
 	AMBRQerMap              map[uuid.UUID]uint32
 	QerUpfMap               map[string]uint32
 	AdditionalQosFlows      map[uint8]*QoSFlow // Key: qfi
+	// QoS flows the AN failed to set up or modify, not yet reported to the PCF
+	failedQosFlows []failedQosFlow
+	// Per PCC rule ID, the consecutive reports of the PCC rule failing again with the same failure
+	// code in the SM policy decisions the PCF returns to SM policy updates
+	RuleReportRounds map[string]RuleReportRound
 
 	// URR
 	UrrIDGenerator     *idgenerator.IDGenerator
@@ -213,8 +226,17 @@ type SMContext struct {
 	ChargingID    int32
 	RequestedUnit uint64
 
-	chargingReleaseMu   sync.Mutex
-	chargingReleaseDone bool
+	chargingMu                       sync.Mutex
+	chargingReleaseRequested         bool
+	chargingReleaseState             ChargingReleaseState
+	chargingReleaseLastErr           error
+	chargingReleaseRequest           *pendingChargingRequest
+	chargingUpdateState              ChargingUpdateState
+	chargingUpdateLastErr            error
+	chargingUpdateRequest            *pendingChargingRequest
+	chargingInvocationSequenceNumber int32
+	// chargingUsedUnitSequenceNumber is the last UsedUnitContainer localSequenceNumber.
+	chargingUsedUnitSequenceNumber int32
 	// key = urrid
 	// All urr can map to a rating group
 	// However, a rating group may map to more than one urr
@@ -431,6 +453,20 @@ func RemoveSMContext(ref string) {
 	// context unreachable, leaking its UE IP address.
 	canonicalRef.CompareAndDelete(canonicalName(smContext.Identifier, smContext.PDUSessionID), ref)
 	smContext.Log.Infof("smContext[%s] is deleted from pool", ref)
+}
+
+// CountSMContextsByState returns the number of SM contexts in the pool for each state name.
+// Every state is present, so a state without contexts is reported as 0.
+func CountSMContextsByState() map[string]int {
+	counts := make(map[string]int)
+	for state := InActive; state <= PFCPModification; state++ {
+		counts[state.String()] = 0
+	}
+	smContextPool.Range(func(_, value any) bool {
+		counts[value.(*SMContext).State().String()]++
+		return true
+	})
+	return counts
 }
 
 // *** add unit test ***//

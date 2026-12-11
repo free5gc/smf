@@ -32,13 +32,34 @@ func BuildSessionEstablishmentRequest(
 	qerList []*context.QER,
 	urrList []*context.URR,
 ) (*goPfcpMessage.SessionEstablishmentRequest, error) {
+	request, _, err := PrepareSessionEstablishmentRequest(
+		upNodeID, upN4Addr, upfUUID, smContext, pdrList, farList, barList, qerList, urrList,
+	)
+	return request, err
+}
+
+// PrepareSessionEstablishmentRequest returns a request and the rule changes to
+// commit only after its response has been validated. Callers serialize work
+// for this SM context until the prepared changes are settled.
+func PrepareSessionEstablishmentRequest(
+	upNodeID pfcptype.NodeID,
+	upN4Addr string,
+	upfUUID string,
+	smContext *context.SMContext,
+	pdrList []*context.PDR,
+	farList []*context.FAR,
+	barList []*context.BAR,
+	qerList []*context.QER,
+	urrList []*context.URR,
+) (*goPfcpMessage.SessionEstablishmentRequest, *RuleChanges, error) {
+	changes := &RuleChanges{}
 	if smContext == nil {
-		return nil, fmt.Errorf("build PFCP Session Establishment Request: nil SM context")
+		return nil, nil, fmt.Errorf("build PFCP Session Establishment Request: nil SM context")
 	}
 
 	snssai, err := newSessionSNSSAIIE(smContext)
 	if err != nil {
-		return nil, fmt.Errorf("build PFCP Session Establishment S-NSSAI: %w", err)
+		return nil, nil, fmt.Errorf("build PFCP Session Establishment S-NSSAI: %w", err)
 	}
 
 	nodeIP := upN4Addr
@@ -47,39 +68,42 @@ func BuildSessionEstablishmentRequest(
 	}
 	sessionContext := smContext.PFCPContext[nodeIP]
 	if sessionContext == nil {
-		return nil, fmt.Errorf("build PFCP Session Establishment Request: missing PFCP context for UPF %s", nodeIP)
+		return nil, nil, fmt.Errorf("build PFCP Session Establishment Request: missing PFCP context for UPF %s", nodeIP)
+	}
+	if sessionContext.RuleStateError != nil {
+		return nil, nil, sessionContext.RuleStateError
 	}
 	if sessionContext.LocalSEID == 0 {
-		return nil, fmt.Errorf("build PFCP Session Establishment Request: local SEID for UPF %s is zero", nodeIP)
+		return nil, nil, fmt.Errorf("build PFCP Session Establishment Request: local SEID for UPF %s is zero", nodeIP)
 	}
 
 	nodeIDIE, err := newNodeIDIE(context.GetSelf().CPNodeID)
 	if err != nil {
-		return nil, fmt.Errorf("build PFCP Session Establishment Node ID: %w", err)
+		return nil, nil, fmt.Errorf("build PFCP Session Establishment Node ID: %w", err)
 	}
 	cpAddress := context.GetSelf().ExternalIP()
 	if cpAddress == nil {
-		return nil, fmt.Errorf("SMF PFCP external address is not configured")
+		return nil, nil, fmt.Errorf("SMF PFCP external address is not configured")
 	}
 	var cpIPv4, cpIPv6 net.IP
 	if cpIPv4 = cpAddress.To4(); cpIPv4 == nil {
 		cpIPv6 = cpAddress.To16()
 		if cpIPv6 == nil {
-			return nil, fmt.Errorf("SMF PFCP external address %q is invalid", cpAddress)
+			return nil, nil, fmt.Errorf("SMF PFCP external address %q is invalid", cpAddress)
 		}
 	}
 	cpFSEID := ie.NewFSEID(sessionContext.LocalSEID, cpIPv4, cpIPv6)
 	if cpFSEID == nil {
-		return nil, fmt.Errorf("build PFCP Session Establishment CP F-SEID")
+		return nil, nil, fmt.Errorf("build PFCP Session Establishment CP F-SEID")
 	}
 
 	createTrafficEndpoints, err := newCreateTrafficEndpointIEs(sessionContext, pdrList)
 	if err != nil {
-		return nil, fmt.Errorf("build Create Traffic Endpoint: %w", err)
+		return nil, nil, fmt.Errorf("build Create Traffic Endpoint: %w", err)
 	}
 	splitEndpoint, err := newSplitUplinkEndpointIE(smContext, nodeIP, createTrafficEndpoints)
 	if err != nil {
-		return nil, fmt.Errorf("build Create Traffic Endpoint of the split uplink: %w", err)
+		return nil, nil, fmt.Errorf("build Create Traffic Endpoint of the split uplink: %w", err)
 	}
 	if splitEndpoint != nil {
 		createTrafficEndpoints = append(createTrafficEndpoints, splitEndpoint)
@@ -90,78 +114,108 @@ func BuildSessionEstablishmentRequest(
 	createQERs := make([]*ie.IE, 0, len(qerList))
 	createURRs := make([]*ie.IE, 0, len(urrList))
 
-	// TODO(go-pfcp migration): Building a request still changes rule state to
-	// RULE_CREATE before the UPF accepts it. Replace this with a prepared change
-	// set and commit it only after a validated accepted response.
+	// TS 29.244 V17.10.0, 6.3.2.2-3: building the request is not confirmation
+	// that the UPF stored its rules. Keep them pending until acceptance.
+	seenPDRs := make(map[uint16]bool)
 	for index, pdr := range pdrList {
 		if pdr == nil {
-			return nil, fmt.Errorf("build Create PDR at index %d: nil PDR", index)
+			return nil, nil, fmt.Errorf("build Create PDR at index %d: nil PDR", index)
 		}
 		if pdr.Disabled {
 			continue
 		}
 
+		if seenPDRs[pdr.PDRID] {
+			continue
+		}
+		seenPDRs[pdr.PDRID] = true
+
+		if pdr.State > context.RULE_QUERY {
+			return nil, nil, fmt.Errorf("build Create PDR: unsupported state %d", pdr.State)
+		}
 		if pdr.State == context.RULE_INITIAL {
 			createPDR, buildErr := newCreatePDRIE(pdr)
 			if buildErr != nil {
-				return nil, fmt.Errorf("build Create PDR %d: %w", pdr.PDRID, buildErr)
+				return nil, nil, fmt.Errorf("build Create PDR %d: %w", pdr.PDRID, buildErr)
 			}
 			createPDRs = append(createPDRs, createPDR)
+			changes.add(&pdr.State, context.RULE_CREATE)
 		}
-		pdr.State = context.RULE_CREATE
 	}
 
+	seenFARs := make(map[uint32]bool)
 	for index, far := range farList {
 		if far == nil {
-			return nil, fmt.Errorf("build Create FAR at index %d: nil FAR", index)
+			return nil, nil, fmt.Errorf("build Create FAR at index %d: nil FAR", index)
+		}
+		if seenFARs[far.FARID] {
+			continue
+		}
+		seenFARs[far.FARID] = true
+
+		if far.State > context.RULE_QUERY {
+			return nil, nil, fmt.Errorf("build Create FAR: unsupported state %d", far.State)
 		}
 		if far.State == context.RULE_INITIAL {
 			createFAR, buildErr := newCreateFARIE(smContext.FARToSend(far))
 			if buildErr != nil {
-				return nil, fmt.Errorf("build Create FAR %d: %w", far.FARID, buildErr)
+				return nil, nil, fmt.Errorf("build Create FAR %d: %w", far.FARID, buildErr)
 			}
 			createFARs = append(createFARs, createFAR)
+			changes.add(&far.State, context.RULE_CREATE)
 		}
-		far.State = context.RULE_CREATE
 	}
 
+	seenBARs := make(map[uint8]bool)
 	for index, bar := range barList {
 		if bar == nil {
-			return nil, fmt.Errorf("build Create BAR at index %d: nil BAR", index)
+			return nil, nil, fmt.Errorf("build Create BAR at index %d: nil BAR", index)
+		}
+		if seenBARs[bar.BARID] {
+			continue
+		}
+		seenBARs[bar.BARID] = true
+
+		if bar.State > context.RULE_QUERY {
+			return nil, nil, fmt.Errorf("build Create BAR: unsupported state %d", bar.State)
 		}
 		if bar.State == context.RULE_INITIAL {
 			createBARs = append(createBARs, newCreateBARIE(bar))
+			changes.add(&bar.State, context.RULE_CREATE)
 		}
-		bar.State = context.RULE_CREATE
 	}
 	if len(createBARs) > 1 {
-		return nil, fmt.Errorf("build PFCP Session Establishment Request: %d Create BAR IEs, want at most 1", len(createBARs))
+		return nil, nil, fmt.Errorf(
+			"build PFCP Session Establishment Request: %d Create BAR IEs, want at most 1", len(createBARs))
 	}
 
 	qerByID := make(map[uint32]*context.QER, len(qerList))
 	for index, qer := range qerList {
 		if qer == nil {
-			return nil, fmt.Errorf("build Create QER at index %d: nil QER", index)
+			return nil, nil, fmt.Errorf("build Create QER at index %d: nil QER", index)
 		}
 		qerByID[qer.QERID] = qer
 	}
 	qerIDs := sortedRuleIDs(qerByID)
 	for _, qerID := range qerIDs {
 		qer := qerByID[qerID]
+		if qer.State > context.RULE_QUERY {
+			return nil, nil, fmt.Errorf("build Create QER: unsupported state %d", qer.State)
+		}
 		if qer.State == context.RULE_INITIAL {
 			createQER, buildErr := newCreateQERIE(qer)
 			if buildErr != nil {
-				return nil, fmt.Errorf("build Create QER %d: %w", qer.QERID, buildErr)
+				return nil, nil, fmt.Errorf("build Create QER %d: %w", qer.QERID, buildErr)
 			}
 			createQERs = append(createQERs, createQER)
+			changes.add(&qer.State, context.RULE_CREATE)
 		}
-		qer.State = context.RULE_CREATE
 	}
 
 	urrByID := make(map[uint32]*context.URR, len(urrList))
 	for index, urr := range urrList {
 		if urr == nil {
-			return nil, fmt.Errorf("build Create URR at index %d: nil URR", index)
+			return nil, nil, fmt.Errorf("build Create URR at index %d: nil URR", index)
 		}
 		urrByID[urr.URRID] = urr
 	}
@@ -169,13 +223,16 @@ func BuildSessionEstablishmentRequest(
 	smContext.Log.Infof("[BuildEstReq] UPF=%s urrList=%d unique_urrs=%d", upfUUID, len(urrList), len(urrByID))
 	for _, urrID := range urrIDs {
 		urr := urrByID[urrID]
+		if state := smContext.GetUrrState(upfUUID, urr.URRID); state > context.RULE_QUERY {
+			return nil, nil, fmt.Errorf("build Create URR %d: unsupported state %d", urr.URRID, state)
+		}
 		if smContext.GetUrrState(upfUUID, urr.URRID) == context.RULE_INITIAL {
 			createURR, buildErr := newCreateURRIE(urr)
 			if buildErr != nil {
-				return nil, fmt.Errorf("build Create URR %d: %w", urr.URRID, buildErr)
+				return nil, nil, fmt.Errorf("build Create URR %d: %w", urr.URRID, buildErr)
 			}
 			createURRs = append(createURRs, createURR)
-			smContext.SetUrrState(upfUUID, urr.URRID, context.RULE_CREATE)
+			changes.addURR(smContext, upfUUID, urr.URRID)
 		}
 	}
 
@@ -194,7 +251,7 @@ func BuildSessionEstablishmentRequest(
 	topLevelIEs = append(topLevelIEs, createBARs...)
 	topLevelIEs = append(topLevelIEs, ie.NewPDNType(ie.PDNTypeIPv4))
 
-	return goPfcpMessage.NewSessionEstablishmentRequest(1, 0, 0, 0, 0, topLevelIEs...), nil
+	return goPfcpMessage.NewSessionEstablishmentRequest(1, 0, 0, 0, 0, topLevelIEs...), changes, nil
 }
 
 // newSessionSNSSAIIE supplies the optional session identity from TS 29.244
@@ -501,21 +558,35 @@ func newCreateURRIE(urr *context.URR) (*ie.IE, error) {
 	if urr.MeasurementPeriod != 0 {
 		children = append(children, ie.NewMeasurementPeriod(urr.MeasurementPeriod))
 	}
-	if urr.VolumeThreshold != 0 {
-		children = append(children, ie.NewVolumeThreshold(
-			0x06, 0, urr.VolumeThreshold, urr.VolumeThreshold,
-		))
+	if threshold := newVolumeThresholdIE(urr); threshold != nil {
+		children = append(children, threshold)
 	}
-	if urr.VolumeQuota != 0 {
-		children = append(children, ie.NewVolumeQuota(
-			0x07, urr.VolumeQuota, urr.VolumeQuota, urr.VolumeQuota,
-		))
+	if quota := newVolumeQuotaIE(urr); quota != nil {
+		children = append(children, quota)
 	}
 	children = append(children, newMeasurementInformationIE(urr.MeasurementInformation))
 	if !urr.QuotaValidityTime.IsZero() {
 		children = append(children, ie.NewQuotaValidityTime(urr.QuotaValidityTime.Sub(pfcpTimeEpoch)))
 	}
 	return ie.NewCreateURR(children...), nil
+}
+
+// The trigger distinguishes an explicit zero threshold/quota from an omitted IE.
+func newVolumeThresholdIE(urr *context.URR) *ie.IE {
+	if urr.VolumeThreshold == 0 && !urr.ReportingTrigger.HasVOLTH() {
+		return nil
+	}
+	if urr.VolumeThresholdIsTotal {
+		return ie.NewVolumeThreshold(0x01, urr.VolumeThreshold, 0, 0)
+	}
+	return ie.NewVolumeThreshold(0x06, 0, urr.VolumeThreshold, urr.VolumeThreshold)
+}
+
+func newVolumeQuotaIE(urr *context.URR) *ie.IE {
+	if urr.VolumeQuota == 0 && !urr.ReportingTrigger.HasVOLQU() {
+		return nil
+	}
+	return ie.NewVolumeQuota(0x01, urr.VolumeQuota, 0, 0)
 }
 
 func newNodeIDIE(nodeID pfcptype.NodeID) (*ie.IE, error) {
