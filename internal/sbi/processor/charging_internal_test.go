@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1242,11 +1243,25 @@ func chargingReleaseOrderServer(t *testing.T, handler http.HandlerFunc) *httptes
 	return s
 }
 
-func chargingReleaseOrderProfile(name models.Nrf_NFMgmt_ServiceName, root string) models.Nrf_NFDisc_NFProfile {
+func chargingReleaseOrderProfile(name models.Nrf_NFMgmt_ServiceName, serverURL string) models.Nrf_NFDisc_NFProfile {
 	return models.Nrf_NFDisc_NFProfile{NfServices: []models.Nrf_NFDisc_NFService{{
-		ServiceName: name, ApiPrefix: root, Scheme: models.UriScheme_HTTP,
+		ServiceName: name, Scheme: models.UriScheme_HTTP, IpEndPoints: testIPEndPoints(serverURL),
 		NfServiceStatus: models.Nrf_NFMgmt_NFServiceStatus_REGISTERED,
 	}}}
+}
+
+// testIPEndPoints advertises an httptest server through ipEndPoints, as an NF
+// registers itself in the NRF; an absolute apiPrefix is not accepted.
+func testIPEndPoints(serverURL string) []models.Nrf_NFMgmt_IpEndPoint {
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(serverURL, "http://"))
+	if err != nil {
+		panic(err)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil {
+		panic(err)
+	}
+	return []models.Nrf_NFMgmt_IpEndPoint{{Ipv4Address: host, Port: int32(portNumber)}}
 }
 
 func chargingReleaseOrderFailure(t *testing.T, w http.ResponseWriter) {
