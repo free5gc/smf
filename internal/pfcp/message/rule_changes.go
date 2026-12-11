@@ -27,6 +27,11 @@ func (changes *RuleChanges) addURR(sm *context.SMContext, upfID string, id uint3
 	})
 }
 
+// clearEndMarker settles SNDEM: End Markers are asked once per AN tunnel switch.
+func (changes *RuleChanges) clearEndMarker(parameters *context.ForwardingParameters) {
+	changes.commits = append(changes.commits, func() { parameters.SendEndMarker = false })
+}
+
 // Commit settles this request once. TS 29.244 V17.10.0, 6.3.2.2 and 6.3.3.2-3
 // distinguish accepted operations from rejected ones. The internal state
 // convention is unchanged: RULE_CREATE means no pending PDR/FAR operation,
