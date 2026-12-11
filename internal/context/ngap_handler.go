@@ -418,7 +418,7 @@ func configureIndirectForwardingTunnel(ctx *SMContext, forwardingGTP *ngapie.GTP
 	}
 
 	ANUPF := defaultPath.FirstDPNode.UPF
-	_, finishWork, err := ANUPF.BeginSessionWork()
+	_, _, finishWork, err := ANUPF.BeginSessionWork()
 	if err != nil {
 		return err
 	}

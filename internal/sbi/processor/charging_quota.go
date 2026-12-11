@@ -375,7 +375,7 @@ func (p *Processor) deliverChargingTarget(
 	if err := validateChargingBinding(sm, target); err != nil {
 		return err
 	}
-	association, finish, err := target.upf.BeginSessionWork()
+	association, _, finish, err := target.upf.BeginSessionWork()
 	if err != nil {
 		return err
 	}
@@ -418,11 +418,14 @@ func (p *Processor) deliverChargingTarget(
 		target.uncertain = fmt.Errorf("%w: %w", target.uncertain, err)
 		return target.uncertain
 	}
-	if reply == nil || reply.Cause == nil || reply.SEID() != target.localSEID || reply.Sequence() != request.Sequence() {
+	if reply == nil || reply.Cause == nil || reply.Sequence() != request.Sequence() {
 		target.uncertain = p.queuePFCPModificationRecovery(sm, sm.PFCPContext[ip.String()], target.uncertain)
 		return target.uncertain
 	}
 	cause, causeErr := reply.Cause.Cause()
+	if causeErr == nil {
+		cancelAssociationIfLost(target.upf, target.generation, cause)
+	}
 	if causeErr != nil || cause != ie.CauseRequestAccepted {
 		if causeErr != nil || cause < 64 {
 			target.uncertain = p.queuePFCPModificationRecovery(sm, sm.PFCPContext[ip.String()], target.uncertain)
