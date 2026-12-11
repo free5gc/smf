@@ -53,6 +53,9 @@ const (
 	// RELEASE_TRIGGER_PFCP_POLICY_FAILURE is the SMF-initiated release when a PFCP modification for
 	// an SM policy update fails and the SMF cannot confirm the prior policy is still active.
 	RELEASE_TRIGGER_PFCP_POLICY_FAILURE = "pfcp_policy_failure"
+	// RELEASE_TRIGGER_PFCP_OUTCOME_UNKNOWN is the SMF-initiated release by the PFCP recovery worker
+	// after a PFCP modification whose outcome at the UPF is unknown (for example, a timeout).
+	RELEASE_TRIGGER_PFCP_OUTCOME_UNKNOWN = "pfcp_outcome_unknown"
 
 	// PFCP message types. Only requests the SMF sends are listed. Anything else is reported as other.
 	PFCP_MSG_HEARTBEAT             = "heartbeat"

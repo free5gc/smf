@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
@@ -20,8 +21,10 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	smfcontext "github.com/free5gc/smf/internal/context"
+	business_metrics "github.com/free5gc/smf/internal/metrics/business"
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 	"github.com/free5gc/smf/pkg/factory"
+	"github.com/free5gc/util/metrics/utils"
 )
 
 type issue1280Client struct {
@@ -201,6 +204,15 @@ func TestIssue1280TimeoutHasUnknownRemoteOutcome(t *testing.T) {
 }
 
 func TestIssue1280UncertainModificationReleasesPDUSession(t *testing.T) {
+	business_metrics.GetPduSessionHandlerMetrics("free5gc", smfcontext.CountSMContextsByState)
+	business_metrics.EnablePduSessionMetrics()
+	utils.EnableBusinessMetrics()
+	releaseSuccess := business_metrics.PduSessionReleaseCounter.WithLabelValues(
+		business_metrics.RELEASE_TRIGGER_PFCP_OUTCOME_UNKNOWN, utils.SuccessMetric, business_metrics.PDU_SESSION_EMPTY_CAUSE)
+	releaseFailure := business_metrics.PduSessionReleaseCounter.WithLabelValues(
+		business_metrics.RELEASE_TRIGGER_PFCP_OUTCOME_UNKNOWN, utils.FailureMetric,
+		business_metrics.RELEASE_PFCP_DELETION_FAILURE)
+
 	for _, tc := range []struct {
 		name        string
 		upState     models.Smf_PDUSess_UpCnxState
@@ -286,12 +298,16 @@ func TestIssue1280UncertainModificationReleasesPDUSession(t *testing.T) {
 			t.Cleanup(func() { self.UDMProfile = oldUDM })
 			sm.UeCmRegistered = true
 
+			successBefore := testutil.ToFloat64(releaseSuccess)
+			failureBefore := testutil.ToFloat64(releaseFailure)
 			result := make(chan SendPfcpResult, 1)
 			p.modifyExistingPfcpSession(sm, state, result, "")
 			require.ErrorIs(t, (<-result).Err, context.DeadlineExceeded)
 			now := time.Now()
 			p.retryPendingCharging(t.Context(), now)
 			require.Equal(t, []uint64{202}, deletes, "recovery must initiate PFCP deletion")
+			require.InDelta(t, failureBefore+1, testutil.ToFloat64(releaseFailure), 0)
+			require.InDelta(t, successBefore, testutil.ToFloat64(releaseSuccess), 0)
 			require.Equal(t, uint64(202), session.RemoteSEID)
 			require.Empty(t, transfers)
 			p.modifyExistingPfcpSession(sm, state, result, "")
@@ -305,6 +321,8 @@ func TestIssue1280UncertainModificationReleasesPDUSession(t *testing.T) {
 			require.Len(t, transfers, 1, "start AMF release after N4 is gone")
 			p.retryPendingCharging(t.Context(), now.Add(2*time.Minute))
 			require.Len(t, deletes, 2, "do not repeat N4 deletion after an AMF failure")
+			require.InDelta(t, successBefore+1, testutil.ToFloat64(releaseSuccess), 0, "count the N4 release once")
+			require.InDelta(t, failureBefore+1, testutil.ToFloat64(releaseFailure), 0, "count the N4 failure once")
 			require.Len(t, transfers, 2)
 			<-transfers
 			request := <-transfers
