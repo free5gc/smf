@@ -141,6 +141,103 @@ func TestChargingQuotaThresholdUsesRemainingTotalVolume(t *testing.T) {
 	}
 }
 
+func TestChargingVolumeGrantIndependentOfReportingTriggers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		grant     *models.Chf_ConvCharging_GrantedUnit
+		trigger   models.Chf_ConvCharging_TriggerType
+		wantQuota uint64
+		omitQuota bool
+	}{
+		{
+			name: "threshold", grant: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 500},
+			trigger: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD, wantQuota: 500,
+		},
+		{
+			name: "validity", grant: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 600},
+			trigger: models.Chf_ConvCharging_TriggerType_VALIDITY_TIME, wantQuota: 600,
+		},
+		{
+			name: "grant without triggers", grant: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 700},
+			wantQuota: 700,
+		},
+		{
+			name: "zero grant", grant: &models.Chf_ConvCharging_GrantedUnit{},
+			trigger: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
+		},
+		{
+			name: "no new grant", trigger: models.Chf_ConvCharging_TriggerType_VALIDITY_TIME,
+			wantQuota: 900, omitQuota: true,
+		},
+		{
+			name: "time units only", grant: &models.Chf_ConvCharging_GrantedUnit{Time: 60},
+			trigger: models.Chf_ConvCharging_TriggerType_VALIDITY_TIME, wantQuota: 900, omitQuota: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm, upfs := quotaChargingSession(t, 1)
+			upfID := upfs[0].UUID()
+			rule := sm.UrrTable[upfID][1].Rule
+			smf_context.NewVolumeQuota(900)(rule)
+			info := models.Chf_ConvCharging_MultipleUnitInformation{
+				UPFID: upfID, RatingGroup: 10, GrantedUnit: tc.grant,
+			}
+			if tc.trigger != "" {
+				info.Triggers = []models.Chf_ConvCharging_Trigger{{TriggerType: tc.trigger}}
+			}
+			if tc.trigger == models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD {
+				info.VolumeQuotaThreshold = 100
+			}
+			if tc.trigger == models.Chf_ConvCharging_TriggerType_VALIDITY_TIME {
+				info.ValidityTime = 60
+			}
+			server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+				var request models.Chf_ConvCharging_ChargingDataRequest
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+				chargingSuccess(t, w, &request, info)
+			})
+			sm.SelectedCHFProfile = chargingReleaseOrderProfile(
+				models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+			var wire []byte
+			p.SetActivePFCPClient(&chargingPFCPClient{modify: func(request *message.SessionModificationRequest,
+				_ *net.UDPAddr, local uint64,
+			) (*message.SessionModificationResponse, error) {
+				var err error
+				wire, err = request.Marshal()
+				require.NoError(t, err)
+				return message.NewSessionModificationResponse(
+					0, 0, local, request.Sequence(), 0, ie.NewCause(ie.CauseRequestAccepted)), nil
+			}})
+			p.ReportUsageAndUpdateQuota(sm)
+			state, err := sm.ChargingUpdateResult()
+			require.NoError(t, err)
+			require.Equal(t, smf_context.ChargingUpdateIdle, state)
+			decoded, err := message.Parse(wire)
+			require.NoError(t, err)
+			updates := decoded.(*message.SessionModificationRequest).UpdateURR
+			require.Len(t, updates, 1)
+			update := updates[0]
+			require.Equal(t, tc.wantQuota, rule.VolumeQuota)
+			require.False(t, update.HasVOLQU(), "a grant alone does not request exhaustion reporting")
+			require.Equal(t, tc.trigger == models.Chf_ConvCharging_TriggerType_VALIDITY_TIME, update.HasQUVTI())
+			quota, err := update.VolumeQuota()
+			if tc.omitQuota {
+				require.ErrorIs(t, err, ie.ErrIENotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, quota.HasTOVOL())
+			require.Equal(t, tc.wantQuota, quota.TotalVolume)
+			if tc.trigger == models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD && tc.wantQuota > 0 {
+				require.True(t, update.HasVOLTH())
+				threshold, thresholdErr := update.VolumeThreshold()
+				require.NoError(t, thresholdErr)
+				require.Equal(t, tc.wantQuota-info.VolumeQuotaThreshold, threshold.TotalVolume)
+			}
+		})
+	}
+}
+
 func TestOfflineChargingThresholdKeepsUsageVolume(t *testing.T) {
 	p, sm, upfs := quotaChargingSession(t, 1)
 	upfID := upfs[0].UUID()

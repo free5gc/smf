@@ -55,6 +55,8 @@ type URR struct {
 	VolumeThreshold        uint64 // Consumed volume that triggers a report.
 	VolumeThresholdIsTotal bool   // Otherwise the threshold applies separately to UL and DL.
 	VolumeQuota            uint64 // Granted total volume across UL and DL.
+	VolumeQuotaSet         bool   // An explicit total, including zero, independent of VOLQU.
+	OmitVolumeQuotaUpdate  bool   // No new credit: leave the UPF's remaining quota unchanged.
 }
 
 type UrrEntry struct {
@@ -91,6 +93,8 @@ func NewVolumeQuota(quota uint64) UrrOpt {
 	return func(urr *URR) {
 		urr.ReportingTrigger.SetVOLQU()
 		urr.VolumeQuota = quota
+		urr.VolumeQuotaSet = true
+		urr.OmitVolumeQuotaUpdate = false
 	}
 }
 

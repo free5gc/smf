@@ -95,6 +95,13 @@ func chargingQuotaRejected(
 	return true
 }
 
+// TS 32.291 6.1.6.2.1.11: time, directional volumes and service units
+// are not total volume. The generated model encodes a zero total as {}.
+func hasTotalVolumeGrant(grant *models.Chf_ConvCharging_GrantedUnit) bool {
+	return grant != nil && (grant.TotalVolume != 0 || (grant.Time == 0 && grant.UplinkVolume == 0 &&
+		grant.DownlinkVolume == 0 && grant.ServiceSpecificUnits == 0 && grant.TariffTimeChange == nil))
+}
+
 func (p *Processor) updateGrantedQuotaForRules(
 	smContext *smf_context.SMContext, ui models.Chf_ConvCharging_MultipleUnitInformation, urrs []*smf_context.URR,
 ) {
@@ -110,6 +117,13 @@ func (p *Processor) updateGrantedQuotaForRules(
 		online := chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING
 		urr.VolumeThresholdIsTotal = online
 		if online {
+			// TS 32.291 6.1.6.2.1.8: the grant and usage reporting triggers
+			// are independent. Do not add a VOLQU report just to send zero.
+			urr.OmitVolumeQuotaUpdate = !hasTotalVolumeGrant(ui.GrantedUnit)
+			if !urr.OmitVolumeQuotaUpdate {
+				urr.VolumeQuota = ui.GrantedUnit.TotalVolume
+				urr.VolumeQuotaSet = true
+			}
 			// An omitted threshold or a final zero grant must disable the old threshold.
 			urr.VolumeThreshold = 0
 		}
@@ -238,20 +252,17 @@ func (p *Processor) updateGrantedQuotaForRules(
 			// that the validity time is counted by the UPF, the volume limit is counted by the SMF
 			case models.Chf_ConvCharging_TriggerType_VALIDITY_TIME:
 				if ui.ValidityTime != 0 {
-					urr.ReportingTrigger.SetQUVTI()
+					trigger.SetQUVTI()
 					urr.QuotaValidityTime = time.Now().Add(time.Second * time.Duration(ui.ValidityTime))
 				}
 			case models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED:
-				if chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING {
-					if ui.GrantedUnit != nil {
-						trigger.SetVOLQU()
-						urr.VolumeQuota = ui.GrantedUnit.TotalVolume
-						logger.ChargingLog.Debugf("QUOTA_EXHAUSTED: Setting VolumeQuota=%d", urr.VolumeQuota)
-					} else {
-						// No granted quota, so set the urr.VolumeQuota to 0, upf should stop send traffic
-						logger.ChargingLog.Warnf("No granted quota, setting VolumeQuota=0")
-						trigger.SetVOLQU()
+				if online {
+					trigger.SetVOLQU()
+					if ui.GrantedUnit == nil {
+						// Preserve the existing exhausted-without-credit behavior.
 						urr.VolumeQuota = 0
+						urr.VolumeQuotaSet = true
+						urr.OmitVolumeQuotaUpdate = false
 					}
 				}
 			}
