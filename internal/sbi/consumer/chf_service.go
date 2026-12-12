@@ -18,15 +18,20 @@ import (
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 )
 
+type chargingClient struct {
+	*ConvCharging.APIClient
+	cfg *ConvCharging.Configuration
+}
+
 type nchfService struct {
 	consumer *Consumer
 
 	ConvergedChargingMu sync.RWMutex
 
-	ConvergedChargingClients map[string]*ConvCharging.APIClient
+	ConvergedChargingClients map[string]*chargingClient
 }
 
-func (s *nchfService) getConvergedChargingClient(uri string) *ConvCharging.APIClient {
+func (s *nchfService) getConvergedChargingClient(uri string) *chargingClient {
 	if uri == "" {
 		return nil
 	}
@@ -40,7 +45,7 @@ func (s *nchfService) getConvergedChargingClient(uri string) *ConvCharging.APICl
 	configuration := ConvCharging.NewConfiguration()
 	configuration.SetBasePath(uri)
 	configuration.SetMetrics(sbi_metrics.SbiMetricHook)
-	client = ConvCharging.NewAPIClient(configuration)
+	client = &chargingClient{APIClient: ConvCharging.NewAPIClient(configuration), cfg: configuration}
 
 	s.ConvergedChargingMu.RUnlock()
 	s.ConvergedChargingMu.Lock()
@@ -153,14 +158,19 @@ func (s *nchfService) SendConvergedChargingRequest(
 ) (
 	*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails, error,
 ) {
-	return s.SendConvergedChargingRequestContext(context.Background(), smContext, requestType, multipleUnitUsage)
+	rsp, problem, err := s.SendConvergedChargingRequestContext(
+		context.Background(), smContext, requestType, multipleUnitUsage)
+	if rsp == nil {
+		return nil, problem, err
+	}
+	return rsp.Data, problem, err
 }
 
 // The caller's cancellation bounds retry I/O; retransmission marks only the outgoing copy.
 func (s *nchfService) SendConvergedChargingRequestContext(
 	parent context.Context, smContext *smf_context.SMContext, requestType smf_context.RequestType,
 	multipleUnitUsage []models.Chf_ConvCharging_MultipleUnitUsage,
-) (*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails, error) {
+) (*ChargingResponse, *models.ProblemDetails, error) {
 	logger.ChargingLog.Info("Handle SendConvergedChargingRequest")
 
 	req, chargingDataRef, err := s.prepareConvergedChargingRequest(smContext, requestType, multipleUnitUsage)
@@ -199,29 +209,22 @@ func (s *nchfService) SendConvergedChargingRequestContext(
 	}
 
 	var (
-		response   *models.Chf_ConvCharging_ChargingDataResponse
+		response   *ChargingResponse
 		location   string
 		requestErr error
 	)
-	// Keep each generated API request explicit, then handle HTTP errors once.
+	// Handle HTTP errors uniformly for all charging operations.
 	switch requestType {
 	case smf_context.CHARGING_INIT:
 		request := &ConvCharging.ChargingdataPostRequest{RequestBody: req}
 		rsp, localErr := client.DefaultApi.ChargingdataPost(ctx, request)
 		requestErr = localErr
 		if localErr == nil {
-			response, location = rsp.Chf_ConvCharging_ChargingDataResponse, rsp.Location
+			response = &ChargingResponse{Data: rsp.Chf_ConvCharging_ChargingDataResponse}
+			location = rsp.Location
 		}
 	case smf_context.CHARGING_UPDATE:
-		request := &ConvCharging.ChargingdataChargingDataRefUpdatePostRequest{
-			ChargingDataRef: &chargingDataRef,
-			RequestBody:     req,
-		}
-		rsp, localErr := client.DefaultApi.ChargingdataChargingDataRefUpdatePost(ctx, request)
-		requestErr = localErr
-		if localErr == nil && rsp != nil {
-			response = rsp.Chf_ConvCharging_ChargingDataResponse
-		}
+		response, requestErr = postChargingUpdate(ctx, client.cfg, chargingDataRef, req)
 	case smf_context.CHARGING_RELEASE:
 		request := &ConvCharging.ChargingdataChargingDataRefReleasePostRequest{
 			ChargingDataRef: &chargingDataRef,
@@ -244,12 +247,12 @@ func (s *nchfService) SendConvergedChargingRequestContext(
 		parts := strings.Split(location, "/")
 		smContext.ChargingDataRef = parts[len(parts)-1]
 	case smf_context.CHARGING_UPDATE:
-		if response == nil {
+		if response == nil || response.Data == nil {
 			return nil, nil, fmt.Errorf("charging update returned no response body")
 		}
-		if response.InvocationSequenceNumber != req.InvocationSequenceNumber {
+		if response.Data.InvocationSequenceNumber != req.InvocationSequenceNumber {
 			return nil, nil, fmt.Errorf("%w: got %d want %d", smf_context.ErrChargingResponseSequence,
-				response.InvocationSequenceNumber, req.InvocationSequenceNumber)
+				response.Data.InvocationSequenceNumber, req.InvocationSequenceNumber)
 		}
 	}
 	return response, nil, nil

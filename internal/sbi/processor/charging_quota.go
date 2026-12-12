@@ -15,6 +15,7 @@ import (
 	"github.com/free5gc/smf/internal/logger"
 	pfcp_message "github.com/free5gc/smf/internal/pfcp/message"
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
+	"github.com/free5gc/smf/internal/sbi/consumer"
 )
 
 type chargingQuotaTarget struct {
@@ -61,7 +62,10 @@ func (p *Processor) updateGrantedQuota(
 		if chargingQuotaRejected(smContext, ui, urrs) {
 			continue
 		}
-		p.updateGrantedQuotaForRules(smContext, ui, urrs)
+		// Only decoded Update responses carry explicit field presence.
+		grant := ui.GrantedUnit
+		hasVolume := grant != nil && (grant.TotalVolume != 0 || *grant == (models.Chf_ConvCharging_GrantedUnit{}))
+		p.updateGrantedQuotaForRules(smContext, ui, urrs, hasVolume)
 	}
 }
 
@@ -95,15 +99,9 @@ func chargingQuotaRejected(
 	return true
 }
 
-// TS 32.291 6.1.6.2.1.11: time, directional volumes and service units
-// are not total volume. The generated model encodes a zero total as {}.
-func hasTotalVolumeGrant(grant *models.Chf_ConvCharging_GrantedUnit) bool {
-	return grant != nil && (grant.TotalVolume != 0 || (grant.Time == 0 && grant.UplinkVolume == 0 &&
-		grant.DownlinkVolume == 0 && grant.ServiceSpecificUnits == 0 && grant.TariffTimeChange == nil))
-}
-
 func (p *Processor) updateGrantedQuotaForRules(
 	smContext *smf_context.SMContext, ui models.Chf_ConvCharging_MultipleUnitInformation, urrs []*smf_context.URR,
+	totalVolumePresent bool,
 ) {
 	rg := ui.RatingGroup
 	upfId := ui.UPFID
@@ -117,10 +115,14 @@ func (p *Processor) updateGrantedQuotaForRules(
 		online := chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING
 		urr.VolumeThresholdIsTotal = online
 		if online {
-			// TS 32.291 6.1.6.2.1.8: the grant and usage reporting triggers
-			// are independent. Do not add a VOLQU report just to send zero.
-			urr.OmitVolumeQuotaUpdate = !hasTotalVolumeGrant(ui.GrantedUnit)
-			if !urr.OmitVolumeQuotaUpdate {
+			// TS 32.291 6.1.6.2.1.8: grants are independent of CHF reporting
+			// triggers. gtp5g needs VOLQU to enforce even a threshold-only
+			// grant. Keep it armed without resending the old quota on updates.
+			urr.OmitVolumeQuotaUpdate = !totalVolumePresent
+			if totalVolumePresent || urr.ReportingTrigger.HasVOLQU() {
+				trigger.SetVOLQU()
+			}
+			if totalVolumePresent && ui.GrantedUnit != nil {
 				urr.VolumeQuota = ui.GrantedUnit.TotalVolume
 				urr.VolumeQuotaSet = true
 			}
@@ -278,7 +280,7 @@ func chargingRuleLive(sm *smf_context.SMContext, upfID string, rule *smf_context
 }
 
 func (p *Processor) deliverChargingQuota(
-	ctx context.Context, work *chargingWork, response *models.Chf_ConvCharging_ChargingDataResponse,
+	ctx context.Context, work *chargingWork, response *consumer.ChargingResponse,
 ) error {
 	sm := work.sm
 	// A deleted PFCP session cannot consume or receive any more granted quota.
@@ -299,7 +301,7 @@ func (p *Processor) deliverChargingQuota(
 	}
 	if !work.prepared {
 		// Validate every live original binding before changing any rule or timer.
-		for _, info := range response.MultipleUnitInformation {
+		for _, info := range response.Data.MultipleUnitInformation {
 			owner := chargingOwner{rg: info.RatingGroup, upf: info.UPFID}
 			for _, rule := range work.owners[owner] {
 				if chargingRuleLive(sm, owner.upf, rule) {
@@ -310,7 +312,7 @@ func (p *Processor) deliverChargingQuota(
 				}
 			}
 		}
-		for _, info := range response.MultipleUnitInformation {
+		for i, info := range response.Data.MultipleUnitInformation {
 			owner := chargingOwner{rg: info.RatingGroup, upf: info.UPFID}
 			var live []*smf_context.URR
 			for _, rule := range work.owners[owner] {
@@ -321,7 +323,7 @@ func (p *Processor) deliverChargingQuota(
 			if len(live) == 0 || chargingQuotaRejected(sm, info, live) {
 				continue
 			}
-			p.updateGrantedQuotaForRules(sm, info, live)
+			p.updateGrantedQuotaForRules(sm, info, live, response.TotalVolumePresent[i])
 			target := work.bindings[info.UPFID]
 			for _, rule := range live {
 				found := false

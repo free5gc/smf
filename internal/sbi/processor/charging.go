@@ -13,6 +13,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/sbi/consumer"
 	"github.com/free5gc/smf/pkg/factory"
 )
 
@@ -468,10 +469,10 @@ func (p *Processor) runChargingWork(
 			return nil, sendErr
 		}
 		if work.kind == smf_context.CHARGING_UPDATE {
-			if rsp == nil {
+			if rsp == nil || rsp.Data == nil {
 				return nil, fmt.Errorf("charging update returned no response body")
 			}
-			for _, info := range rsp.MultipleUnitInformation {
+			for _, info := range rsp.Data.MultipleUnitInformation {
 				if _, exists := work.owners[chargingOwner{rg: info.RatingGroup, upf: info.UPFID}]; !exists {
 					work.retryable = false
 					return nil, fmt.Errorf("CHF response has an unknown quota owner")
@@ -497,16 +498,22 @@ func (p *Processor) runChargingWork(
 		sm.FinishChargingRelease(nil)
 		return nil, nil
 	}
-	if err = json.Unmarshal(work.chfResponse, &response); err != nil {
+	var saved consumer.ChargingResponse
+	if err = json.Unmarshal(work.chfResponse, &saved); err != nil {
 		work.retryable = false
 		return nil, err
+	}
+	response = saved.Data
+	if response == nil || len(saved.TotalVolumePresent) != len(response.MultipleUnitInformation) {
+		work.retryable = false
+		return nil, fmt.Errorf("inconsistent charging response metadata")
 	}
 	// Trigger-only ULCL notifications precede PFCP establishment and have no
 	// usage batch/quota continuation. Preserve their notification behavior.
 	if work.quotaDelivery {
 		sm.ChargingQuotaPending(nil)
 		work.retryable = true
-		if err = p.deliverChargingQuota(ctx, work, response); err != nil {
+		if err = p.deliverChargingQuota(ctx, work, &saved); err != nil {
 			return response, err
 		}
 	}

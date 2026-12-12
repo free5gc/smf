@@ -2,10 +2,14 @@ package consumer
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/free5gc/openapi"
+	"github.com/free5gc/openapi/chf/ConvCharging"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 )
@@ -110,4 +114,42 @@ func TestChargingUsedUnitLocalSequenceNumbers(t *testing.T) {
 	body, err := json.Marshal(second)
 	require.NoError(t, err)
 	require.Contains(t, string(body), `"localSequenceNumber":4`)
+}
+
+func TestChargingUpdateResponseHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"preserve HTTP status", http.StatusTooManyRequests, `{"status":400,"cause":"OVERLOAD","detail":"retry later"}`},
+		{"reject null response", http.StatusOK, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, writeErr := w.Write([]byte(tc.body))
+				if writeErr != nil {
+					t.Error(writeErr)
+				}
+			}))
+			defer server.Close()
+			cfg := ConvCharging.NewConfiguration()
+			cfg.SetBasePath(server.URL)
+			cfg.SetHTTPClient(server.Client())
+			rsp, err := postChargingUpdate(t.Context(), cfg, "test", &models.Chf_ConvCharging_ChargingDataRequest{})
+			require.Nil(t, rsp)
+			if tc.status == http.StatusOK {
+				require.ErrorContains(t, err, "no response body")
+				return
+			}
+			var apiErr openapi.GenericOpenAPIError
+			require.ErrorAs(t, err, &apiErr)
+			problem := chargingHTTPProblem(apiErr)
+			require.Equal(t, int32(tc.status), problem.Status)
+			require.Equal(t, "OVERLOAD", problem.Cause)
+			require.Equal(t, "retry later", problem.Detail)
+		})
+	}
 }

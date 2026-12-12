@@ -144,25 +144,25 @@ func TestChargingQuotaThresholdUsesRemainingTotalVolume(t *testing.T) {
 func TestChargingVolumeGrantIndependentOfReportingTriggers(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		grant     *models.Chf_ConvCharging_GrantedUnit
+		grant     string
 		trigger   models.Chf_ConvCharging_TriggerType
 		wantQuota uint64
 		omitQuota bool
 	}{
 		{
-			name: "threshold", grant: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 500},
+			name: "threshold", grant: `{"totalVolume":500}`,
 			trigger: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD, wantQuota: 500,
 		},
 		{
-			name: "validity", grant: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 600},
+			name: "validity", grant: `{"totalVolume":600}`,
 			trigger: models.Chf_ConvCharging_TriggerType_VALIDITY_TIME, wantQuota: 600,
 		},
 		{
-			name: "grant without triggers", grant: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 700},
+			name: "grant without triggers", grant: `{"totalVolume":700}`,
 			wantQuota: 700,
 		},
 		{
-			name: "zero grant", grant: &models.Chf_ConvCharging_GrantedUnit{},
+			name: "zero grant", grant: `{"totalVolume":0}`,
 			trigger: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
 		},
 		{
@@ -170,17 +170,29 @@ func TestChargingVolumeGrantIndependentOfReportingTriggers(t *testing.T) {
 			wantQuota: 900, omitQuota: true,
 		},
 		{
-			name: "time units only", grant: &models.Chf_ConvCharging_GrantedUnit{Time: 60},
+			name: "time units only", grant: `{"time":60}`,
 			trigger: models.Chf_ConvCharging_TriggerType_VALIDITY_TIME, wantQuota: 900, omitQuota: true,
 		},
+		{
+			name: "zero total with other units", grant: `{"totalVolume":0,"uplinkVolume":12,"time":60,"serviceSpecificUnits":3}`,
+			trigger: models.Chf_ConvCharging_TriggerType_VALIDITY_TIME,
+		},
+		{name: "empty grant at exhaustion", grant: "{}", trigger: models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED},
+		{name: "zero directional unit", grant: `{"uplinkVolume":0}`, wantQuota: 900, omitQuota: true},
+		{name: "null total", grant: `{"totalVolume":null}`, wantQuota: 900, omitQuota: true},
+		{name: "null grant", grant: "null", wantQuota: 900, omitQuota: true},
+		{name: "empty grant", grant: "{}", wantQuota: 900, omitQuota: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, sm, upfs := quotaChargingSession(t, 1)
 			upfID := upfs[0].UUID()
 			rule := sm.UrrTable[upfID][1].Rule
-			smf_context.NewVolumeQuota(900)(rule)
+			rule.VolumeQuota = 900
+			if tc.omitQuota {
+				rule.ReportingTrigger.SetVOLQU()
+			}
 			info := models.Chf_ConvCharging_MultipleUnitInformation{
-				UPFID: upfID, RatingGroup: 10, GrantedUnit: tc.grant,
+				UPFID: upfID, RatingGroup: 10,
 			}
 			if tc.trigger != "" {
 				info.Triggers = []models.Chf_ConvCharging_Trigger{{TriggerType: tc.trigger}}
@@ -191,10 +203,27 @@ func TestChargingVolumeGrantIndependentOfReportingTriggers(t *testing.T) {
 			if tc.trigger == models.Chf_ConvCharging_TriggerType_VALIDITY_TIME {
 				info.ValidityTime = 60
 			}
+			var calls atomic.Int32
 			server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
 				var request models.Chf_ConvCharging_ChargingDataRequest
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-				chargingSuccess(t, w, &request, info)
+				if calls.Add(1) == 2 {
+					chargingSuccess(t, w, &request, models.Chf_ConvCharging_MultipleUnitInformation{
+						UPFID: upfID, RatingGroup: 10, ValidityTime: 60,
+						Triggers: []models.Chf_ConvCharging_Trigger{{TriggerType: models.Chf_ConvCharging_TriggerType_VALIDITY_TIME}},
+					})
+					return
+				}
+				// Use wire JSON: the generated omitempty scalar would discard explicit zeros.
+				type unit struct {
+					models.Chf_ConvCharging_MultipleUnitInformation
+					Grant json.RawMessage `json:"grantedUnit,omitempty"`
+				}
+				w.Header().Set("Content-Type", "application/json")
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+					"invocationSequenceNumber": request.InvocationSequenceNumber,
+					"multipleUnitInformation":  []unit{{info, json.RawMessage(tc.grant)}},
+				}))
 			})
 			sm.SelectedCHFProfile = chargingReleaseOrderProfile(
 				models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
@@ -208,6 +237,7 @@ func TestChargingVolumeGrantIndependentOfReportingTriggers(t *testing.T) {
 				return message.NewSessionModificationResponse(
 					0, 0, local, request.Sequence(), 0, ie.NewCause(ie.CauseRequestAccepted)), nil
 			}})
+			report := sm.UrrReports[0]
 			p.ReportUsageAndUpdateQuota(sm)
 			state, err := sm.ChargingUpdateResult()
 			require.NoError(t, err)
@@ -218,7 +248,7 @@ func TestChargingVolumeGrantIndependentOfReportingTriggers(t *testing.T) {
 			require.Len(t, updates, 1)
 			update := updates[0]
 			require.Equal(t, tc.wantQuota, rule.VolumeQuota)
-			require.False(t, update.HasVOLQU(), "a grant alone does not request exhaustion reporting")
+			require.True(t, update.HasVOLQU(), "gtp5g needs VOLQU even when no fresh credit is sent")
 			require.Equal(t, tc.trigger == models.Chf_ConvCharging_TriggerType_VALIDITY_TIME, update.HasQUVTI())
 			quota, err := update.VolumeQuota()
 			if tc.omitQuota {
@@ -233,6 +263,24 @@ func TestChargingVolumeGrantIndependentOfReportingTriggers(t *testing.T) {
 				threshold, thresholdErr := update.VolumeThreshold()
 				require.NoError(t, thresholdErr)
 				require.Equal(t, tc.wantQuota-info.VolumeQuotaThreshold, threshold.TotalVolume)
+			}
+			// A later validity-only update must retain enforcement without
+			// resetting a partially consumed grant by resending its quota IE.
+			if tc.wantQuota > 0 {
+				wire = nil
+				report.ReportTpye = models.Chf_ConvCharging_TriggerType_VALIDITY_TIME
+				sm.UrrReports = append(sm.UrrReports, report)
+				p.ReportUsageAndUpdateQuota(sm)
+				require.Equal(t, int32(2), calls.Load())
+				decoded, err = message.Parse(wire)
+				require.NoError(t, err)
+				updates = decoded.(*message.SessionModificationRequest).UpdateURR
+				require.Len(t, updates, 1)
+				require.True(t, updates[0].HasVOLQU())
+				require.True(t, updates[0].HasQUVTI())
+				_, err = updates[0].VolumeQuota()
+				require.ErrorIs(t, err, ie.ErrIENotFound)
+				require.Equal(t, tc.wantQuota, rule.VolumeQuota)
 			}
 		})
 	}
