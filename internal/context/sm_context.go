@@ -146,6 +146,9 @@ type SMContext struct {
 	DLDirectForwardingTunnel *ngapie.UPTransportLayerInformation
 	IndirectForwardingTunnel *DataPath
 	QosFlowsToBeForwarded    []int64
+	// HandoverTargetANTunnel is the target NG-RAN's DL tunnel of a prepared
+	// handover, until its execution.
+	HandoverTargetANTunnel *ngapie.GTPTunnel
 
 	// UP Security support TS 29.502 R16 6.1.6.2.39
 	UpSecurity                                                     *models.UpSecurity
