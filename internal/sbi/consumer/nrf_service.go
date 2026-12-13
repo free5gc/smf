@@ -149,6 +149,11 @@ func (s *nnrfService) processRegisterResponse(
 		}
 	}
 	if applyOAuth2 {
+		if oauth2 {
+			if err := openapi.ValidateOAuthTLS(string(smfContext.URIScheme), smfContext.NrfUri); err != nil {
+				return err
+			}
+		}
 		if err := smfContext.SetOAuth2Required(oauth2); err != nil {
 			return err
 		}
