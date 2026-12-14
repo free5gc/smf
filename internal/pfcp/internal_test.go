@@ -1420,11 +1420,13 @@ func TestSendSessionDeletionRequestRequiresCause(t *testing.T) {
 
 func TestSendSessionDeletionRequestWithZeroResponseSEID(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		cause uint8
+		name     string
+		cause    uint8
+		accepted bool
 	}{
-		{"unknown session", ie.CauseSessionContextNotFound},
-		{"acceptance requires local SEID", ie.CauseRequestAccepted},
+		{"unknown session", ie.CauseSessionContextNotFound, true},
+		{"no association", ie.CauseNoEstablishedPFCPAssociation, true},
+		{"acceptance requires local SEID", ie.CauseRequestAccepted, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := startTestPfcpServer(t)
@@ -1436,13 +1438,47 @@ func TestSendSessionDeletionRequestWithZeroResponseSEID(t *testing.T) {
 			if peerErr := <-done; peerErr != nil {
 				t.Fatalf("UPF peer error: %v", peerErr)
 			}
-			if tc.cause == ie.CauseSessionContextNotFound {
+			if tc.accepted {
 				if err != nil {
 					t.Fatalf("SendSessionDeletionRequest(): %v", err)
 				}
 				assertCause(t, response.Cause, tc.cause)
 			} else if err == nil || !strings.Contains(err.Error(), "SEID") {
 				t.Fatalf("SendSessionDeletionRequest() error = %v, want SEID mismatch", err)
+			}
+		})
+	}
+}
+
+// go-upf answers Cause 72 with SEID 0, as it rejects before it looks the
+// session up. Any other response must still carry this SMF's SEID.
+func TestSendSessionModificationRequestWithZeroResponseSEID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cause    uint8
+		accepted bool
+	}{
+		{"no association", ie.CauseNoEstablishedPFCPAssociation, true},
+		{"other rejection requires local SEID", ie.CauseRequestRejected, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := startTestPfcpServer(t)
+			peer, done := startAssociationPeer(t, func(request message.Message) (message.Message, error) {
+				return message.NewSessionModificationResponse(
+					0, 0, 0, request.Sequence(), 0, ie.NewCause(tc.cause)), nil
+			})
+			response, err := s.SendSessionModificationRequest(t.Context(),
+				message.NewSessionModificationRequest(0, 0, 77, 0, 0), peer, 42)
+			if peerErr := <-done; peerErr != nil {
+				t.Fatalf("UPF peer error: %v", peerErr)
+			}
+			if tc.accepted {
+				if err != nil {
+					t.Fatalf("SendSessionModificationRequest(): %v", err)
+				}
+				assertCause(t, response.Cause, tc.cause)
+			} else if err == nil || !strings.Contains(err.Error(), "SEID") {
+				t.Fatalf("SendSessionModificationRequest() error = %v, want SEID mismatch", err)
 			}
 		})
 	}

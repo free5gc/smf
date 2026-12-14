@@ -288,7 +288,7 @@ func (p *Processor) establishPfcpSession(
 		fail(errPFCPRecoveryPending)
 		return
 	}
-	associationContext, finishSessionWork, err := state.upf.BeginSessionWork()
+	associationContext, generation, finishSessionWork, err := state.upf.BeginSessionWork()
 	if err != nil {
 		fail(err)
 		return
@@ -343,6 +343,7 @@ func (p *Processor) establishPfcpSession(
 		fail(uncertainPFCPResult(sessionContext, fmt.Errorf("decode PFCP Session Establishment Cause: %w", err)))
 		return
 	}
+	cancelAssociationIfLost(state.upf, generation, cause)
 	if cause != ie.CauseRequestAccepted {
 		if cause < 64 {
 			// TS 29.244 V17.10.0, 6.3.2.2 and 5.2.9: partial acceptance
@@ -576,7 +577,7 @@ func (p *Processor) deleteEstablishedPfcpSession(
 	localSEID uint64,
 	remoteSEID uint64,
 ) error {
-	associationContext, err := upf.AssociationContext()
+	associationContext, _, err := upf.AssociationContext()
 	if err != nil {
 		return err
 	}
@@ -594,7 +595,7 @@ func (p *Processor) sendSessionModificationRequest(
 	if _, recovering := p.pfcpRecoveries.Load(smContext); recovering {
 		return nil, errPFCPRecoveryPending
 	}
-	associationContext, finishSessionWork, err := state.upf.BeginSessionWork()
+	associationContext, generation, finishSessionWork, err := state.upf.BeginSessionWork()
 	if err != nil {
 		return nil, err
 	}
@@ -637,6 +638,7 @@ func (p *Processor) sendSessionModificationRequest(
 		return nil, p.queuePFCPModificationRecovery(smContext, sessionContext,
 			fmt.Errorf("decode PFCP Session Modification Cause: %w", err))
 	}
+	cancelAssociationIfLost(state.upf, generation, cause)
 	if cause == ie.CauseRequestAccepted {
 		if err = applyCreatedPDRs(response.CreatedPDR, request.CreatePDR, sessionContext, state.pdrList); err != nil {
 			return nil, p.queuePFCPModificationRecovery(smContext, sessionContext, err)
@@ -1096,7 +1098,7 @@ func (p *Processor) deletePfcpSession(
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseFailed, Err: fmt.Errorf("nil UPF")}
 		return
 	}
-	associationContext, err := upf.AssociationContext()
+	associationContext, _, err := upf.AssociationContext()
 	if err != nil {
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseFailed, Err: err}
 		return

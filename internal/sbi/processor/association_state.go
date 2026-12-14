@@ -148,14 +148,21 @@ func (p *Processor) releaseAssociationRequestedByUPF(
 	// including waiting for PFCP session work that was already in flight.
 	releaseContext, cancelRelease := associationReleaseContext(pfcpContext, gracefulReleasePeriod)
 	defer cancelRelease()
-	if !upf.BeginAssociationRelease() {
+	generation, ok := upf.BeginAssociationRelease()
+	if !ok {
 		logger.PfcpLog.Infof("PFCP Association Release for UPF%s is already in progress", upfString)
 		return
 	}
-	associationContext, err := upf.AssociationContext()
+	associationContext, currentGeneration, err := upf.AssociationContext()
 	if err != nil {
 		logger.PfcpLog.Errorf("cannot release association to UPF%s: %v", upfString, err)
-		cancelUPFAssociation(upf)
+		upf.CancelAssociationIfGeneration(generation)
+		return
+	}
+	if currentGeneration != generation {
+		// Session work in flight ended the association while the release
+		// waited for it, on a Cause 72 for example, and a new one replaced it.
+		logger.PfcpLog.Infof("PFCP Association Release for UPF%s skipped: the association was replaced", upfString)
 		return
 	}
 
@@ -167,7 +174,7 @@ func (p *Processor) releaseAssociationRequestedByUPF(
 			"cannot release association to UPF%s: active PFCP client does not support Association Release",
 			upfString,
 		)
-		cancelUPFAssociation(upf)
+		upf.CancelAssociationIfGeneration(generation)
 		return
 	}
 	_, err = client.SendAssociationReleaseRequest(associationContext, &net.UDPAddr{
@@ -177,9 +184,10 @@ func (p *Processor) releaseAssociationRequestedByUPF(
 	if err != nil {
 		logger.PfcpLog.Errorf("PFCP Association Release Request to UPF%s failed: %v", upfString, err)
 	}
-	// A lost response leaves the peer's state ambiguous. Invalidate the local
-	// association on both success and failure so no new sessions use this UPF.
-	cancelUPFAssociation(upf)
+	// A lost response leaves the peer's state ambiguous. Invalidate the released
+	// association on both success and failure so no new sessions use it, but keep
+	// any association set up since then, after a Cause 72 for example.
+	upf.CancelAssociationIfGeneration(generation)
 }
 
 // ReleaseAssociation invalidates the existing association without deleting the

@@ -73,6 +73,7 @@ func TestSessionDeletionRetryLimitAndStopConditions(t *testing.T) {
 	}{
 		{name: "three system failures", cause: ie.CauseSystemFailure, want: 3},
 		{name: "already absent", cause: ie.CauseSessionContextNotFound, want: 1, success: true},
+		{name: "no association", cause: ie.CauseNoEstablishedPFCPAssociation, want: 1, success: true},
 		{name: "transport timeout", sendErr: context.DeadlineExceeded, want: 3},
 		{name: "association canceled", cause: ie.CauseSystemFailure, cancel: true, want: 1},
 	} {

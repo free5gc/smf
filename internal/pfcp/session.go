@@ -126,20 +126,25 @@ func (s *PfcpServer) SendSessionModificationRequest(
 			"received unexpected response %T for PFCP Session Modification Request", received,
 		))
 	}
-	if response.SEID() != localSEID {
-		return nil, unknownSessionOutcome(fmt.Errorf(
-			"PFCP Session Modification Response from %v has SEID %d, want %d",
-			addr, response.SEID(), localSEID,
-		))
-	}
 	if response.Cause == nil {
 		return nil, unknownSessionOutcome(fmt.Errorf(
 			"PFCP Session Modification Response from %v is missing Cause", addr,
 		))
 	}
-	if _, err = response.Cause.Cause(); err != nil {
+	cause, err := response.Cause.Cause()
+	if err != nil {
 		return nil, unknownSessionOutcome(fmt.Errorf(
 			"decode PFCP Session Modification Response Cause from %v: %w", addr, err,
+		))
+	}
+	// A UPF without the PFCP association rejects with Cause 72. go-upf does so
+	// before it looks the session up, so with SEID 0. The transaction layer
+	// already matched the peer and sequence number.
+	noAssociation := response.HasSEID() && response.SEID() == 0 && cause == ie.CauseNoEstablishedPFCPAssociation
+	if response.SEID() != localSEID && !noAssociation {
+		return nil, unknownSessionOutcome(fmt.Errorf(
+			"PFCP Session Modification Response from %v has SEID %d, want %d",
+			addr, response.SEID(), localSEID,
 		))
 	}
 	return response, nil
@@ -191,9 +196,11 @@ func (s *PfcpServer) SendSessionDeletionRequest(
 		)
 	}
 	// TS 29.244 V17.10.0, 7.2.2.4.2: a UPF that does not know the
-	// session responds with SEID 0 and Cause 65. The transaction layer
-	// already matched the peer and sequence number.
-	unknownSession := response.HasSEID() && response.SEID() == 0 && cause == ie.CauseSessionContextNotFound
+	// session responds with SEID 0 and Cause 65. go-upf also uses SEID 0 when
+	// it rejects with Cause 72, before it looks the session up. The transaction
+	// layer already matched the peer and sequence number.
+	unknownSession := response.HasSEID() && response.SEID() == 0 &&
+		(cause == ie.CauseSessionContextNotFound || cause == ie.CauseNoEstablishedPFCPAssociation)
 	if response.SEID() != localSEID && !unknownSession {
 		return nil, fmt.Errorf(
 			"PFCP Session Deletion Response from %v has SEID %d, want %d",
