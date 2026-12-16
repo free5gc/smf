@@ -571,7 +571,7 @@ func newCreateURRIE(urr *context.URR) (*ie.IE, error) {
 	return ie.NewCreateURR(children...), nil
 }
 
-// The trigger distinguishes an explicit zero threshold/quota from an omitted IE.
+// The trigger distinguishes an explicit zero threshold from an omitted IE.
 func newVolumeThresholdIE(urr *context.URR) *ie.IE {
 	if urr.VolumeThreshold == 0 && !urr.ReportingTrigger.HasVOLTH() {
 		return nil
@@ -583,7 +583,7 @@ func newVolumeThresholdIE(urr *context.URR) *ie.IE {
 }
 
 func newVolumeQuotaIE(urr *context.URR) *ie.IE {
-	if urr.VolumeQuota == 0 && !urr.ReportingTrigger.HasVOLQU() {
+	if !urr.VolumeQuotaSet && urr.VolumeQuota == 0 && !urr.ReportingTrigger.HasVOLQU() {
 		return nil
 	}
 	return ie.NewVolumeQuota(0x01, urr.VolumeQuota, 0, 0)

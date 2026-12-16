@@ -15,7 +15,20 @@ import (
 	"github.com/free5gc/smf/internal/logger"
 	pfcp_message "github.com/free5gc/smf/internal/pfcp/message"
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
+	"github.com/free5gc/smf/internal/sbi/consumer"
 )
+
+// The CHF trigger configures future reports. Only the acknowledged batch
+// can establish that this particular URR actually exhausted its credit.
+func reportedExhaustion(reports []smf_context.UsageReport, upf string, id uint32) bool {
+	for _, report := range reports {
+		if report.UrrId == id && (report.UpfId == "" || report.UpfId == upf) &&
+			report.ReportTpye == models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED {
+			return true
+		}
+	}
+	return false
+}
 
 type chargingQuotaTarget struct {
 	upfID                 string
@@ -61,7 +74,12 @@ func (p *Processor) updateGrantedQuota(
 		if chargingQuotaRejected(smContext, ui, urrs) {
 			continue
 		}
-		p.updateGrantedQuotaForRules(smContext, ui, urrs)
+		// Only decoded Update responses carry explicit field presence.
+		grant := ui.GrantedUnit
+		hasVolume := grant != nil && (grant.TotalVolume != 0 || *grant == (models.Chf_ConvCharging_GrantedUnit{}))
+		p.updateGrantedQuotaForRules(smContext, ui, urrs, consumer.UnitPresence{
+			TotalVolume: hasVolume, Threshold: ui.VolumeQuotaThreshold != 0,
+		}, smContext.UrrReports)
 	}
 }
 
@@ -97,6 +115,7 @@ func chargingQuotaRejected(
 
 func (p *Processor) updateGrantedQuotaForRules(
 	smContext *smf_context.SMContext, ui models.Chf_ConvCharging_MultipleUnitInformation, urrs []*smf_context.URR,
+	fields consumer.UnitPresence, reports []smf_context.UsageReport,
 ) {
 	rg := ui.RatingGroup
 	upfId := ui.UPFID
@@ -108,12 +127,31 @@ func (p *Processor) updateGrantedQuotaForRules(
 		smContext.SetUrrState(upfId, urr.URRID, smf_context.RULE_UPDATE)
 		chgInfo := smContext.ChargingInfo[urr.URRID]
 		online := chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING
+		previous := urr.QuotaThreshold
 		urr.VolumeThresholdIsTotal = online
 		if online {
-			// An omitted threshold or a final zero grant must disable the old threshold.
+			// TS 32.291 6.1.6.2.1.8: grants are independent of CHF reporting
+			// triggers. gtp5g needs VOLQU to enforce even a threshold-only
+			// grant. Keep it armed without resending the old quota on updates.
+			urr.OmitVolumeQuotaUpdate = !fields.TotalVolume
+			if fields.TotalVolume || urr.ReportingTrigger.HasVOLQU() {
+				trigger.SetVOLQU()
+			}
+			if fields.TotalVolume && ui.GrantedUnit != nil {
+				urr.ReportedVolume = 0
+				urr.VolumeQuota = ui.GrantedUnit.TotalVolume
+				urr.VolumeQuotaSet = true
+			}
+			// TS 32.255 5.2.1.2.1: threshold values and trigger selection persist independently.
+			if fields.Threshold {
+				urr.QuotaThreshold = ui.VolumeQuotaThreshold
+			}
+			// TS 32.290 5.4.5: only a present trigger list replaces the configuration.
+			if ui.Triggers != nil {
+				urr.ThresholdEnabled = false
+			}
 			urr.VolumeThreshold = 0
 		}
-
 		for _, t := range ui.Triggers {
 			switch t.TriggerType {
 			case models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT:
@@ -215,48 +253,46 @@ func (p *Processor) updateGrantedQuotaForRules(
 						"should only be applied to PDU session level charging")
 				}
 			case models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD:
-				if ui.VolumeQuotaThreshold <= 0 {
+				if online {
+					urr.ThresholdEnabled = true
 					continue
 				}
-				if online {
-					if ui.GrantedUnit == nil || ui.GrantedUnit.TotalVolume <= 0 {
-						continue
-					}
-					// TS 32.290 5.4.2 specifies remaining quota; PFCP expects consumed volume.
-					// Both values apply to the total grant, not to each direction separately.
-					quota := ui.GrantedUnit.TotalVolume
-					remaining := ui.VolumeQuotaThreshold
-					// gtp5g treats zero as disabled. Use its smallest active threshold
-					// so the next traffic packet reports an already reached threshold.
-					urr.VolumeThreshold = max(uint64(1), quota-min(quota, remaining))
-				} else {
-					// Offline charging has no granted quota and retains its usage threshold.
-					urr.VolumeThreshold = ui.VolumeQuotaThreshold
+				if ui.VolumeQuotaThreshold == 0 {
+					continue
 				}
+				// Offline charging has no granted quota and retains its usage threshold.
+				urr.VolumeThreshold = ui.VolumeQuotaThreshold
 				trigger.SetVOLTH()
 			// The difference between the quota validity time and the volume limit is
 			// that the validity time is counted by the UPF, the volume limit is counted by the SMF
 			case models.Chf_ConvCharging_TriggerType_VALIDITY_TIME:
 				if ui.ValidityTime != 0 {
-					urr.ReportingTrigger.SetQUVTI()
+					trigger.SetQUVTI()
 					urr.QuotaValidityTime = time.Now().Add(time.Second * time.Duration(ui.ValidityTime))
 				}
 			case models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED:
-				if chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING {
-					if ui.GrantedUnit != nil {
-						trigger.SetVOLQU()
-						urr.VolumeQuota = ui.GrantedUnit.TotalVolume
-						logger.ChargingLog.Debugf("QUOTA_EXHAUSTED: Setting VolumeQuota=%d", urr.VolumeQuota)
-					} else {
-						// No granted quota, so set the urr.VolumeQuota to 0, upf should stop send traffic
-						logger.ChargingLog.Warnf("No granted quota, setting VolumeQuota=0")
-						trigger.SetVOLQU()
+				if online {
+					trigger.SetVOLQU()
+					if ui.GrantedUnit == nil && reportedExhaustion(reports, upfId, urr.URRID) {
+						// Preserve the existing exhausted-without-credit behavior.
 						urr.VolumeQuota = 0
+						urr.VolumeQuotaSet = true
+						urr.OmitVolumeQuotaUpdate = false
 					}
 				}
 			}
 		}
 
+		// TS 29.244 5.2.2.3.1: a query already adjusts the UPF threshold.
+		urr.OmitThresholdUpdate = online && urr.OmitVolumeQuotaUpdate &&
+			urr.ReportingTrigger.HasVOLTH() && previous == urr.QuotaThreshold
+		if online && urr.VolumeQuota > urr.ReportedVolume && urr.ThresholdEnabled && urr.QuotaThreshold > 0 {
+			// TS 32.290 5.4.2: CHF specifies remaining octets, PFCP consumed octets.
+			// gtp5g treats zero as disabled, so report on the next packet at the boundary.
+			quota := urr.VolumeQuota - min(urr.VolumeQuota, urr.ReportedVolume)
+			urr.VolumeThreshold = max(uint64(1), quota-min(quota, urr.QuotaThreshold))
+			trigger.SetVOLTH()
+		}
 		urr.ReportingTrigger = trigger
 	} // end for each urr
 }
@@ -266,8 +302,32 @@ func chargingRuleLive(sm *smf_context.SMContext, upfID string, rule *smf_context
 	return entry != nil && entry.Rule == rule && entry.RefCount > 0 && entry.State != smf_context.RULE_REMOVE
 }
 
+func (work *chargingWork) accountReportedVolume() {
+	for _, report := range work.reports {
+		info := work.sm.ChargingInfo[report.UrrId]
+		if info == nil || info.ChargingMethod != models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING ||
+			(report.UpfId != "" && report.UpfId != info.UpfId) {
+			continue
+		}
+		owner := chargingOwner{rg: info.RatingGroup, upf: info.UpfId}
+		for _, rule := range work.owners[owner] {
+			if rule.URRID == report.UrrId && chargingRuleLive(work.sm, owner.upf, rule) {
+				// TS 29.244 5.2.2.2.1 note 9: expiry discards unused volume.
+				// Never derive a fresh threshold from that credit without a new grant.
+				if report.ReportTpye == models.Chf_ConvCharging_TriggerType_VALIDITY_TIME {
+					rule.ReportedVolume = rule.VolumeQuota
+					break
+				}
+				left := rule.VolumeQuota - min(rule.VolumeQuota, rule.ReportedVolume)
+				rule.ReportedVolume += min(left, report.TotalVolume)
+				break
+			}
+		}
+	}
+}
+
 func (p *Processor) deliverChargingQuota(
-	ctx context.Context, work *chargingWork, response *models.Chf_ConvCharging_ChargingDataResponse,
+	ctx context.Context, work *chargingWork, response *consumer.ChargingResponse,
 ) error {
 	sm := work.sm
 	// A deleted PFCP session cannot consume or receive any more granted quota.
@@ -288,7 +348,7 @@ func (p *Processor) deliverChargingQuota(
 	}
 	if !work.prepared {
 		// Validate every live original binding before changing any rule or timer.
-		for _, info := range response.MultipleUnitInformation {
+		for _, info := range response.Data.MultipleUnitInformation {
 			owner := chargingOwner{rg: info.RatingGroup, upf: info.UPFID}
 			for _, rule := range work.owners[owner] {
 				if chargingRuleLive(sm, owner.upf, rule) {
@@ -299,7 +359,10 @@ func (p *Processor) deliverChargingQuota(
 				}
 			}
 		}
-		for _, info := range response.MultipleUnitInformation {
+		// Account once before applying any new grants. A successful response
+		// may omit individual owners or the entire multipleUnitInformation list.
+		work.accountReportedVolume()
+		for i, info := range response.Data.MultipleUnitInformation {
 			owner := chargingOwner{rg: info.RatingGroup, upf: info.UPFID}
 			var live []*smf_context.URR
 			for _, rule := range work.owners[owner] {
@@ -310,7 +373,7 @@ func (p *Processor) deliverChargingQuota(
 			if len(live) == 0 || chargingQuotaRejected(sm, info, live) {
 				continue
 			}
-			p.updateGrantedQuotaForRules(sm, info, live)
+			p.updateGrantedQuotaForRules(sm, info, live, response.Units[i], work.reports)
 			target := work.bindings[info.UPFID]
 			for _, rule := range live {
 				found := false

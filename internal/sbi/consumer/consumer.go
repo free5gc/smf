@@ -3,7 +3,6 @@ package consumer
 import (
 	"github.com/free5gc/openapi/amf/Comm"
 	AmfEvtExpos "github.com/free5gc/openapi/amf/EvtExpos"
-	"github.com/free5gc/openapi/chf/ConvCharging"
 	"github.com/free5gc/openapi/nrf/NFDisc"
 	"github.com/free5gc/openapi/nrf/NFMgmt"
 	"github.com/free5gc/openapi/pcf/SMPolCtrl"
@@ -49,7 +48,7 @@ func NewConsumer(smf app.App) (*Consumer, error) {
 
 	c.nchfService = &nchfService{
 		consumer:                 c,
-		ConvergedChargingClients: make(map[string]*ConvCharging.APIClient),
+		ConvergedChargingClients: make(map[string]*chargingClient),
 	}
 
 	c.nudmService = &nudmService{
