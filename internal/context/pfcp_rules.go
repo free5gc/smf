@@ -279,6 +279,7 @@ type FAR struct {
 
 // Forwarding Parameters. 7.5.2.3-2
 type ForwardingParameters struct {
+	OuterHeaderOnly      bool // Update only the DL tunnel on an installed FAR.
 	DestinationInterface pfcptype.DestinationInterface
 	NetworkInstance      *pfcptype.NetworkInstance
 	OuterHeaderCreation  *pfcptype.OuterHeaderCreation

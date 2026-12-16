@@ -276,6 +276,15 @@ func newUpdatePDRIE(pdr *context.PDR) (*ie.IE, error) {
 }
 
 func newUpdateFARIE(far *context.FAR) (*ie.IE, error) {
+	// TS 29.244 V17.10.0, 6.3.3.2 and Tables 7.5.4.3-1/2: a tunnel-only
+	// update identifies the FAR and changes only Outer Header Creation.
+	if params := far.ForwardingParameters; params != nil && params.OuterHeaderOnly {
+		update, err := newUpdateForwardingParametersIE(params)
+		if err != nil {
+			return nil, err
+		}
+		return ie.NewUpdateFAR(ie.NewFARID(far.FARID), update), nil
+	}
 	children := []*ie.IE{ie.NewFARID(far.FARID), newApplyActionIE(far.ApplyAction)}
 	if far.BAR != nil {
 		children = append(children, ie.NewBARID(far.BAR.BARID))
@@ -314,7 +323,10 @@ func newUpdateForwardingParametersIE(parameters *context.ForwardingParameters) (
 	if parameters.DestinationInterface.InterfaceValue > 0x0f {
 		return nil, fmt.Errorf("destination interface %d exceeds 4 bits", parameters.DestinationInterface.InterfaceValue)
 	}
-	children := []*ie.IE{ie.NewDestinationInterface(parameters.DestinationInterface.InterfaceValue)}
+	var children []*ie.IE
+	if !parameters.OuterHeaderOnly {
+		children = append(children, ie.NewDestinationInterface(parameters.DestinationInterface.InterfaceValue))
+	}
 	if networkInstance := parameters.NetworkInstance; networkInstance != nil {
 		children = append(children, newNetworkInstanceIE(networkInstance))
 	}

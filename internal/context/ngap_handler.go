@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 
 	ngapie "github.com/free5gc/ngap/ie"
 	"github.com/free5gc/openapi/models"
@@ -102,20 +103,32 @@ func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) err
 	return nil
 }
 
-func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) error {
+func HandlePDUSessionResourceModifyResponseTransfer(
+	b []byte, ctx *SMContext,
+) (net.IP, uint32, error) {
 	resourceModifyResponseTransfer := ngapie.PDUSessionResourceModifyResponseTransfer{}
 
 	err := ngapie.UnmarshalBinary(b, &resourceModifyResponseTransfer)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 
-	if DLInfo := resourceModifyResponseTransfer.DLNGUUPTNLInformation; DLInfo != nil {
-		if GTPTunnel := gtpTunnelFromUPTransport(DLInfo); GTPTunnel != nil {
-			ctx.Tunnel.UpdateANInformation(
-				GTPTunnel.TransportLayerAddress.Value.Bytes,
-				binary.BigEndian.Uint32(GTPTunnel.GTPTEID.Value))
+	// TS 38.413 V17.10.0, 8.2.3.2 and 9.3.2.4-5: the optional DL tunnel
+	// replaces the session endpoint. TS 38.414 V17.0.0, 5.3 puts IPv4 first
+	// in a dual address. Prefer IPv4 here to match the existing N3 setup.
+	var ip net.IP
+	var teid uint32
+	if dl := gtpTunnelFromUPTransport(resourceModifyResponseTransfer.DLNGUUPTNLInformation); dl != nil {
+		addr := dl.TransportLayerAddress.Value
+		switch addr.BitLength {
+		case 32, 160:
+			ip = addr.Bytes[:net.IPv4len]
+		case 128:
+			ip = addr.Bytes
+		default:
+			return nil, 0, fmt.Errorf("invalid DL transport address length %d", addr.BitLength)
 		}
+		teid = binary.BigEndian.Uint32(dl.GTPTEID.Value)
 	}
 
 	if qosInfoList := resourceModifyResponseTransfer.QosFlowAddOrModifyResponseList; qosInfoList != nil {
@@ -152,7 +165,7 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 		}
 	}
 
-	return nil
+	return ip, teid, nil
 }
 
 // HandlePDUSessionResourceModifyUnsuccessfulTransfer handles the rejection by the AN of a whole PDU
