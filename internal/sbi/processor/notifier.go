@@ -20,6 +20,22 @@ import (
 
 var errPFCPPolicyUpdate = errors.New("PFCP session update failed")
 
+func (p *Processor) HandleN1N2TransferFailureNotification(
+	c *gin.Context, smContextRef string, notification models.Amf_Comm_N1N2MsgTxfrFailureNotification,
+) {
+	// The session can be released during paging. Acknowledge late notifications
+	// so the AMF can clear the pending N1/N2 message.
+	if smf_context.GetSMContextByRef(smContextRef) == nil {
+		logger.PduSessLog.Warnf("N1N2 transfer failure notification for unknown SM context[%s]", smContextRef)
+	} else {
+		logger.PduSessLog.Warnf(
+			"N1N2 transfer failed for SM context[%s]: cause[%s], N1N2 message[%s]",
+			smContextRef, notification.Cause, notification.N1n2MsgDataUri,
+		)
+	}
+	c.Status(http.StatusNoContent)
+}
+
 func (p *Processor) HandleChargingNotification(
 	c *gin.Context,
 	chargingNotifyRequest models.Chf_ConvCharging_ChargingNotifyRequest,

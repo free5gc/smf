@@ -10,6 +10,7 @@ OAuth policy.
 | --- | --- | --- |
 | Incoming `/nsmf-callback/v1/sm-policies/:smContextRef/update` | Npcf_SMPolicyControl_UpdateNotify: TS 23.502 V17.12.0 table 5.2.5.1-1; TS 29.512 V17.18.0 clauses 4.2.3.2 and 5.5.2 | Not used |
 | Incoming `/nsmf-callback/v1/sm-policies/:smContextRef/terminate` | Policy-association termination notification under UpdateNotify: TS 29.512 V17.18.0 clauses 4.2.3.1, 4.2.3.3 and 5.5.3 | Not used; handler remains unimplemented (501) |
+| Incoming `/nsmf-callback/v1/n1n2-failures/:smContextRef` | Namf_Communication_N1N2TransferFailureNotification: TS 29.518 clauses 5.2.2.3.2 and 6.1.5.6. The SMF implicitly subscribes by providing `n1n2FailureTxfNotifURI` in the transfer request. | Not used |
 | Incoming `/nsmf-callback/v1/:notifyUri` | Nchf_ConvergedCharging_Notify: TS 32.290 V17.7.0 table 6.2.1-1 and clauses 6.2.2/6.2.5; session creation implicitly subscribes the SMF. TS 32.291 V17.12.0 clause 6.1.5 specifies the callback | Not used |
 | Outgoing `SendSMContextStatusNotification` | Notify SM Context Status: TS 29.502 V17.12.0 table 5.2.1-1; implicit subscription described explicitly in TS 29.501 V17.7.0 clause 4.6.2.2.1 | Neither requested nor sent |
 | Outgoing `SendUpPathChgEventExposureNotification` | Nsmf_EventExposure_Notify: TS 29.508 V17.17.0 table 4.2.1-1 and clause 4.2.2 | Neither requested nor sent |
@@ -39,5 +40,6 @@ conformance or implement the existing policy-termination stub.
 - [TS 29.502 V17.12.0](https://www.etsi.org/deliver/etsi_ts/129500_129599/129502/17.12.00_60/ts_129502v171200p.pdf)
 - [TS 29.508 V17.17.0](https://www.etsi.org/deliver/etsi_ts/129500_129599/129508/17.17.00_60/ts_129508v171700p.pdf)
 - [TS 29.512 V17.18.0](https://www.etsi.org/deliver/etsi_ts/129500_129599/129512/17.18.00_60/ts_129512v171800p.pdf)
+- [TS 29.518 V17.11.0](https://www.etsi.org/deliver/etsi_ts/129500_129599/129518/17.11.00_60/ts_129518v171100p.pdf)
 - [TS 32.290 V17.7.0](https://www.etsi.org/deliver/etsi_ts/132200_132299/132290/17.07.00_60/ts_132290v170700p.pdf)
 - [TS 32.291 V17.12.0](https://www.etsi.org/deliver/etsi_ts/132200_132299/132291/17.12.00_60/ts_132291v171200p.pdf)

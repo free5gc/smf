@@ -5,8 +5,12 @@ import (
 	"net"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
+
+	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/pkg/factory"
 )
 
 func TestSessionReportRequestFromUPFWithoutAssociation(t *testing.T) {
@@ -44,4 +48,22 @@ func TestSessionReportRequestFromUPFWithoutAssociation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestN1N2FailureNotificationURIIdentifiesSMContext(t *testing.T) {
+	self := smf_context.GetSelf()
+	oldScheme, oldAddress, oldPort := self.URIScheme, self.RegisterIPv4, self.SBIPort
+	t.Cleanup(func() {
+		self.URIScheme, self.RegisterIPv4, self.SBIPort = oldScheme, oldAddress, oldPort
+	})
+	self.URIScheme = "http"
+	self.RegisterIPv4 = "127.0.0.2"
+	self.SBIPort = 8000
+
+	smContext := &smf_context.SMContext{Ref: "urn:uuid:session-ref"}
+	require.Equal(t,
+		"http://127.0.0.2:8000"+factory.SmfCallbackUriPrefix+
+			"/n1n2-failures/urn:uuid:session-ref",
+		n1N2FailureNotificationURI(smContext),
+	)
 }
