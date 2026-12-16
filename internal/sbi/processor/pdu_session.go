@@ -647,6 +647,20 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		}
 	}
 
+	var setupResponse *smf_context.SetupResponse
+	if smContextUpdateData.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PDU_RES_SETUP_RSP {
+		setupResponse, err = smf_context.DecodeSetupResponse(relatedBytes(body.BinaryDataN2SmInformation))
+		if err != nil {
+			// TS 29.502 Table 6.1.3.3.4.2.2-2: reject invalid N2 SM information before changing UP state.
+			smContext.Log.Errorf("Decode PDUSessionResourceSetupResponseTransfer failed: %v", err)
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, smf_errors.N2SmError.Cause)
+			c.JSON(http.StatusForbidden, models.Smf_PDUSess_SmContextUpdateError{
+				Error: &smf_errors.N2SmError,
+			})
+			return
+		}
+	}
+
 	tunnel := smContext.Tunnel
 	dcTunnel := smContext.DCTunnel
 	pdrList := []*smf_context.PDR{}
@@ -761,10 +775,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 		}
 
-		if err = smf_context.
-			HandlePDUSessionResourceSetupResponseTransfer(relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
-			smContext.Log.Errorf("Handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
-		} else if smContext.NrdcIndicator {
+		setupResponse.Apply(smContext)
+		if smContext.NrdcIndicator {
 			for _, pdr := range pdrList {
 				// Remove all PDRs and FARs except the default PDR
 				if pdr.Precedence != 255 {
