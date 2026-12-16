@@ -105,6 +105,7 @@ func (p *Processor) updateGrantedQuotaForRules(
 	for _, urr := range urrs {
 		logger.ChargingLog.Debugf("Will update URR[%d] with quota from RatingGroup[%d]", urr.URRID, rg)
 		trigger := pfcptype.ReportingTrigger{}
+		urr.QuotaValidityTime = 0
 		smContext.SetUrrState(upfId, urr.URRID, smf_context.RULE_UPDATE)
 		chgInfo := smContext.ChargingInfo[urr.URRID]
 		online := chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING
@@ -234,12 +235,13 @@ func (p *Processor) updateGrantedQuotaForRules(
 					urr.VolumeThreshold = ui.VolumeQuotaThreshold
 				}
 				trigger.SetVOLTH()
-			// The difference between the quota validity time and the volume limit is
-			// that the validity time is counted by the UPF, the volume limit is counted by the SMF
 			case models.Chf_ConvCharging_TriggerType_VALIDITY_TIME:
-				if ui.ValidityTime != 0 {
-					urr.ReportingTrigger.SetQUVTI()
-					urr.QuotaValidityTime = time.Now().Add(time.Second * time.Duration(ui.ValidityTime))
+				// 3GPP TS 29.244 V17.10.0, clauses 5.2.2.2.1 and 8.2.19:
+				// Include QUVTI in the complete trigger set for a UPF that advertises VTIME.
+				upf := smf_context.GetUpfById(upfId)
+				if ui.ValidityTime > 0 && upf != nil && upf.SupportsQuotaValidityTime() {
+					trigger.SetQUVTI()
+					urr.QuotaValidityTime = time.Duration(ui.ValidityTime) * time.Second
 				}
 			case models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED:
 				if chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING {

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"sort"
-	"time"
 
 	"github.com/wmnsk/go-pfcp/ie"
 	goPfcpMessage "github.com/wmnsk/go-pfcp/message"
@@ -15,8 +14,6 @@ import (
 )
 
 const maxPFCPBitrate = uint64(1<<40 - 1)
-
-var pfcpTimeEpoch = time.Date(1900, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 // BuildSessionEstablishmentRequest maps SMF rule state directly to concrete
 // go-pfcp IEs. Sequence 0 is intentional: TxTransaction assigns the final
@@ -565,8 +562,10 @@ func newCreateURRIE(urr *context.URR) (*ie.IE, error) {
 		children = append(children, quota)
 	}
 	children = append(children, newMeasurementInformationIE(urr.MeasurementInformation))
-	if !urr.QuotaValidityTime.IsZero() {
-		children = append(children, ie.NewQuotaValidityTime(urr.QuotaValidityTime.Sub(pfcpTimeEpoch)))
+	// 3GPP TS 29.244 V17.10.0, Table 7.5.2.4-1 and clause 8.2.132:
+	// Provide the validity duration in seconds when expiry reporting is requested.
+	if urr.QuotaValidityTime > 0 {
+		children = append(children, ie.NewQuotaValidityTime(urr.QuotaValidityTime))
 	}
 	return ie.NewCreateURR(children...), nil
 }
