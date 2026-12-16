@@ -371,7 +371,7 @@ func newUpdateURRIE(urr *context.URR) (*ie.IE, error) {
 	if urr.MeasurementPeriod != 0 {
 		children = append(children, ie.NewMeasurementPeriod(urr.MeasurementPeriod))
 	}
-	if threshold := newVolumeThresholdIE(urr); threshold != nil {
+	if threshold := newVolumeThresholdIE(urr); threshold != nil && !urr.OmitThresholdUpdate {
 		children = append(children, threshold)
 	}
 	// Do not replenish previously consumed credit on a trigger-only update.

@@ -504,9 +504,14 @@ func (p *Processor) runChargingWork(
 		return nil, err
 	}
 	response = saved.Data
-	if response == nil || len(saved.TotalVolumePresent) != len(response.MultipleUnitInformation) {
+	if response == nil || len(saved.Units) != len(response.MultipleUnitInformation) {
 		work.retryable = false
 		return nil, fmt.Errorf("inconsistent charging response metadata")
+	}
+	for i, fields := range saved.Units {
+		if fields.EmptyTriggers {
+			response.MultipleUnitInformation[i].Triggers = []models.Chf_ConvCharging_Trigger{}
+		}
 	}
 	// Trigger-only ULCL notifications precede PFCP establishment and have no
 	// usage batch/quota continuation. Preserve their notification behavior.

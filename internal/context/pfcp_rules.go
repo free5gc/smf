@@ -53,6 +53,10 @@ type URR struct {
 	QuotaValidityTime      time.Time
 	MeasurementInformation pfcptype.MeasurementInformation
 	VolumeThreshold        uint64 // Consumed volume that triggers a report.
+	ThresholdEnabled       bool
+	OmitThresholdUpdate    bool
+	ReportedVolume         uint64 // Usage acknowledged since the last total-volume grant.
+	QuotaThreshold         uint64 // CHF threshold before conversion to consumed volume.
 	VolumeThresholdIsTotal bool   // Otherwise the threshold applies separately to UL and DL.
 	VolumeQuota            uint64 // Granted total volume across UL and DL.
 	VolumeQuotaSet         bool   // An explicit total, including zero, independent of VOLQU.

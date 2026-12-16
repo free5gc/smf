@@ -12,12 +12,17 @@ import (
 	"github.com/free5gc/openapi/models"
 )
 
-// ChargingResponse retains the presence of optional totalVolume fields in
-// response order. The generated uint64 with omitempty loses explicit zeroes
-// both during decode and when the SMF freezes the response for quota retries.
+// UnitPresence preserves optional zeroes and empty arrays across the
+// generated model's omitempty retry snapshot, in response order.
+type UnitPresence struct {
+	TotalVolume   bool
+	Threshold     bool
+	EmptyTriggers bool
+}
+
 type ChargingResponse struct {
-	Data               *models.Chf_ConvCharging_ChargingDataResponse
-	TotalVolumePresent []bool
+	Data  *models.Chf_ConvCharging_ChargingDataResponse
+	Units []UnitPresence
 }
 
 // Only Update needs the original field presence. Use the generated client's
@@ -60,7 +65,8 @@ func postChargingUpdate(
 	// TS 32.291 Table 6.1.6.2.1.11-1: each type of unit is optional.
 	var wire struct {
 		Units []struct {
-			Grant map[string]json.RawMessage `json:"grantedUnit"`
+			Threshold *uint64                    `json:"volumeQuotaThreshold"`
+			Grant     map[string]json.RawMessage `json:"grantedUnit"`
 		} `json:"multipleUnitInformation"`
 	}
 	if err = json.Unmarshal(data, &wire); err != nil {
@@ -69,8 +75,11 @@ func postChargingUpdate(
 	if len(wire.Units) != len(model.MultipleUnitInformation) {
 		return nil, fmt.Errorf("inconsistent charging unit count")
 	}
-	present := make([]bool, len(wire.Units))
+	present := make([]UnitPresence, len(wire.Units))
 	for i, unit := range wire.Units {
+		t := model.MultipleUnitInformation[i].Triggers
+		present[i].Threshold = unit.Threshold != nil
+		present[i].EmptyTriggers = t != nil && len(t) == 0
 		if len(unit.Grant) == 0 {
 			// free5GC CHF sends {} with QUOTA_EXHAUSTED for a final zero
 			// grant. Let the existing no-credit fallback handle that case.
@@ -78,7 +87,7 @@ func postChargingUpdate(
 			continue
 		}
 		raw, ok := unit.Grant["totalVolume"]
-		present[i] = ok && string(raw) != "null"
+		present[i].TotalVolume = ok && string(raw) != "null"
 	}
-	return &ChargingResponse{Data: model, TotalVolumePresent: present}, nil
+	return &ChargingResponse{Data: model, Units: present}, nil
 }
