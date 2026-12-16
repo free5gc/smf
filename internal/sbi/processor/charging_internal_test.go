@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -27,6 +28,63 @@ import (
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
 )
+
+// TS 29.244 clauses 5.2.2.3.1 and 7.5.4.10 scope a Query URR to the target PFCP session.
+func TestLocationChangeQueriesOnlyANUPFSessionURRs(t *testing.T) {
+	env := newModIndTestEnv(t)
+	sm := env.sm
+	nodeID, second := newSourceTestUPF(t, "192.0.2.58")
+	second.EstablishAssociation(t.Context())
+	t.Cleanup(second.CancelAssociation)
+	sm.PFCPContext[nodeID.IP.String()] = &smf_context.PFCPSessionContext{LocalSEID: 3, RemoteSEID: 4}
+	sm.Tunnel.DataPathPool[2] = modIndTestDataPath(second, 3, 100, 2, smf_context.RULE_CREATE)
+	sm.Tunnel.DataPathPool[3] = modIndTestDataPath(env.upf, 5, 90, 3, smf_context.RULE_CREATE)
+
+	// ID 10 is shared by two paths on the first UPF and reused by the second UPF.
+	addURRs := func(pathID int64, ids ...uint32) {
+		node := sm.Tunnel.DataPathPool[pathID].FirstDPNode
+		pdr := node.UpLinkTunnel.PDR
+		for _, id := range ids {
+			urr := sm.RegisterUrr(node.UPF.UUID(), &smf_context.URR{URRID: id, MeasureMethod: smf_context.MesureMethodVol})
+			sm.SetUrrState(node.UPF.UUID(), id, smf_context.RULE_CREATE)
+			pdr.URR = append(pdr.URR, urr)
+		}
+	}
+	addURRs(1, 10, 11)
+	addURRs(2, 10, 22)
+	addURRs(3, 10, 13)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+	env.p.HandlePDUSessionSMContextUpdate(c, models.UpdateSmContextRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+			UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
+			UeLocation: &models.UserLocation{NrLocation: &models.NrLocation{Tai: &models.Tai{Tac: "000002"}}},
+		},
+	}, sm.Ref)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// DataPathPool iteration order is unspecified. Match each query by remote SEID.
+	require.Len(t, env.pfcp.requests, 3)
+	queries := make(map[uint64][]uint32)
+	for range 2 {
+		req := <-env.pfcp.requests
+		require.Empty(t, req.CreateURR, "unexpected Create URR on SEID %d", req.SEID())
+		for _, query := range req.QueryURR {
+			id, err := query.URRID()
+			require.NoError(t, err)
+			queries[req.SEID()] = append(queries[req.SEID()], id)
+		}
+	}
+	require.ElementsMatch(t, []uint32{10, 11, 13}, queries[2])
+	require.ElementsMatch(t, []uint32{10, 22}, queries[4])
+
+	update := <-env.pfcp.requests
+	require.NotEmpty(t, update.UpdateFAR)
+	require.Empty(t, update.QueryURR)
+	require.Empty(t, update.CreateURR)
+}
 
 // Quota calculation and PFCP delivery.
 
