@@ -43,8 +43,10 @@ type choosingUPF struct {
 
 type upfRequest struct {
 	upf          string
+	remoteSEID   uint64
 	establishing bool
 	createPDR    []*ie.IE
+	removePDR    []*ie.IE
 	createFAR    []*ie.IE
 	updateFAR    []*ie.IE
 	endpoints    []*ie.IE
@@ -114,7 +116,7 @@ func (c *choosingUPF) SendSessionModificationRequest(
 ) (*message.SessionModificationResponse, error) {
 	ies := append(c.created(addr.IP.String(), upfRequest{
 		upf: addr.IP.String(), createPDR: request.CreatePDR, createFAR: request.CreateFAR, updateFAR: request.UpdateFAR,
-		endpoints: request.CreateTrafficEndpoint,
+		endpoints: request.CreateTrafficEndpoint, removePDR: request.RemovePDR, remoteSEID: request.SEID(),
 	}), ie.NewCause(ie.CauseRequestAccepted))
 	return message.NewSessionModificationResponse(0, 0, localSEID, request.Sequence(), 0, ies...), nil
 }
@@ -138,6 +140,13 @@ func localFTEID(createPDR *ie.IE) (*ie.FTEIDFields, error) {
 // advertise features, with a choosingUPF for its PFCP requests. It is not
 // activated yet.
 func newFTEIDTestEnv(t *testing.T, features []byte, chain bool) (*modIndTestEnv, *choosingUPF) {
+	t.Helper()
+	return newFTEIDTestEnvWithAccessPaths(t, features, chain, false)
+}
+
+func newFTEIDTestEnvWithAccessPaths(
+	t *testing.T, features []byte, chain, separateAccess bool,
+) (*modIndTestEnv, *choosingUPF) {
 	t.Helper()
 	upNode := func(addr string, kinds ...models.Nrf_NFMgmt_UPInterfaceType) *factory.UPNode {
 		node := &factory.UPNode{Type: "UPF", NodeID: addr, Addr: addr}
@@ -174,6 +183,21 @@ func newFTEIDTestEnv(t *testing.T, features []byte, chain bool) (*modIndTestEnv,
 		upInfo.UPNodes["FteidUPF"] = iupf
 		upInfo.UPNodes["FteidPSA"] = anchor(upNode(fteidTestPSA, models.Nrf_NFMgmt_UPInterfaceType_N9))
 		upInfo.Links = append(upInfo.Links, &factory.UPLink{A: "FteidUPF", B: "FteidPSA"})
+	}
+	flowRule := fteidTestPccRule("FteidPccRule-2", 100, "192.0.2.201")
+	trafficControl := make(map[string]*models.Pcf_SMPolCtrl_TrafficControlData)
+	if separateAccess {
+		const dnai = "edge"
+		edgeUPF := anchor(upNode(fteidTestPSA, models.Nrf_NFMgmt_UPInterfaceType_N3))
+		edgeDNN := edgeUPF.SNssaiInfos[0].DnnUpfInfoList[0]
+		edgeDNN.DnaiList = []string{dnai}
+		edgeDNN.Pools = nil
+		upInfo.UPNodes["EdgeUPF"] = edgeUPF
+		upInfo.Links = append(upInfo.Links, &factory.UPLink{A: "FteidGNB", B: "EdgeUPF"})
+		flowRule.RefTcData = []string{dnai}
+		trafficControl[dnai] = &models.Pcf_SMPolCtrl_TrafficControlData{
+			TcId: dnai, RouteToLocs: []models.RouteToLocation{{Dnai: dnai}},
+		}
 	}
 	config := &factory.Config{
 		Info: &factory.Info{Version: "1.0.0", Description: "F-TEIDs allocated by the UPF"},
@@ -222,8 +246,9 @@ func newFTEIDTestEnv(t *testing.T, features []byte, chain bool) (*modIndTestEnv,
 					FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_BIDIRECTIONAL,
 				}},
 			},
-			"FteidPccRule-2": fteidTestPccRule("FteidPccRule-2", 100, "192.0.2.201"),
+			"FteidPccRule-2": flowRule,
 		},
+		TraffContDecs: trafficControl,
 		QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{modIndTestQosID: {
 			QosId: modIndTestQosID, Var5qi: 9, Arp: &models.Arp{PriorityLevel: 8},
 		}},
@@ -874,4 +899,109 @@ func testSplitAcrossN9(t *testing.T, features []byte) {
 		upfs[request.upf] = true
 	}
 	require.Equal(t, map[string]bool{fteidTestUPF: true, fteidTestPSA: true}, upfs)
+}
+
+func TestSplitRulesReachTheirAccessUPF(t *testing.T) {
+	for _, features := range [][]byte{nil, {0x10, 0}} {
+		t.Run(fmt.Sprintf("features %x", features), func(t *testing.T) {
+			testSplitAccessUPF(t, features)
+		})
+	}
+}
+
+func testSplitAccessUPF(t *testing.T, features []byte) {
+	e, upf := newFTEIDTestEnvWithAccessPaths(t, features, false, true)
+	require.True(t, e.activate(t))
+	e.sm.SetState(smf_context.Active)
+	const flowRuleID = "FteidPccRule-2"
+	mainPath := e.sm.PCCRules[flowRuleID].Datapath.FirstDPNode
+	require.Equal(t, fteidTestUPF, e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode.GetNodeIP())
+	require.Equal(t, fteidTestPSA, mainPath.GetNodeIP(), "the DNAI routes QFI 2 through the second access UPF")
+	mainDL := mainPath.DownLinkTunnel.PDR.PDRID
+	remoteSEID := e.sm.PFCPContext[fteidTestPSA].RemoteSEID
+
+	checkEndpoint := func(rec *httptest.ResponseRecorder, target string, split bool) {
+		t.Helper()
+		var rsp models.UpdateSmContextResponse200
+		require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
+		var confirm ngapie.PDUSessionResourceModifyConfirmTransfer
+		require.NoError(t, ngapie.UnmarshalBinary(rsp.BinaryDataN2SmInformation.Content, &confirm))
+		info := confirm.ULNGUUPTNLInformation
+		teid := e.sm.LocalULTeid
+		chooseID := smf_context.UplinkChooseID
+		if split {
+			require.NotNil(t, confirm.AdditionalNGUUPTNLInformation)
+			require.Len(t, confirm.AdditionalNGUUPTNLInformation.List, 1)
+			info = confirm.AdditionalNGUUPTNLInformation.List[0].ULNGUUPTNLInformation
+			teid = e.sm.LocalULTeidForSplitPDUSession
+			chooseID = smf_context.SplitUplinkChooseID
+		} else {
+			require.Nil(t, confirm.AdditionalNGUUPTNLInformation)
+		}
+		if features != nil {
+			teid = upfTEID(target, chooseID)
+		}
+		tunnel := info.Choice.(*ngapie.GTPTunnel)
+		addr := net.IP(tunnel.TransportLayerAddress.Value.Bytes).String()
+		t.Logf("split=%v PFCP=%s NGAP=%s TEID=%x", split, target, addr, modIndTEID(t, info))
+		if addr != target {
+			t.Errorf("NGAP endpoint %s differs from PFCP destination %s", addr, target)
+		}
+		require.Equal(t, teid, modIndTEID(t, info))
+	}
+
+	upf.requests = nil
+	rec := e.sendModifyIndication(t, modIndSplitTransfer())
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, upf.requests, 1)
+	splitRequest := upf.requests[0]
+	require.Equal(t, fteidTestPSA, splitRequest.upf)
+	require.Equal(t, remoteSEID, splitRequest.remoteSEID)
+	checkEndpoint(rec, splitRequest.upf, true)
+	splitPath := e.sm.DCPCCRules[flowRuleID].Datapath.FirstDPNode
+	require.Equal(t, fteidTestPSA, splitPath.GetNodeIP(), "the moved flow remains on its original UPF")
+	splitPDRs := []uint16{splitPath.UpLinkTunnel.PDR.PDRID, splitPath.DownLinkTunnel.PDR.PDRID}
+	assertPDRIDs := func(expected []uint16, rules []*ie.IE) {
+		t.Helper()
+		ids := make([]uint16, 0, len(rules))
+		for _, rule := range rules {
+			id, err := rule.PDRID()
+			require.NoError(t, err)
+			ids = append(ids, id)
+		}
+		require.ElementsMatch(t, expected, ids)
+	}
+	assertPDRIDs(splitPDRs, splitRequest.createPDR)
+	assertPDRIDs([]uint16{mainDL}, splitRequest.removePDR)
+
+	upf.requests = nil
+	rec = e.sendModifyIndication(t, &ngapie.PDUSessionResourceModifyIndicationTransfer{
+		DLQosFlowPerTNLInformation: modIndQosFlowPerTNL("10.100.0.5", 0x42, 2),
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, upf.requests, 1)
+	releaseRequest := upf.requests[0]
+	require.Equal(t, fteidTestPSA, releaseRequest.upf)
+	require.Equal(t, remoteSEID, releaseRequest.remoteSEID)
+	checkEndpoint(rec, releaseRequest.upf, false)
+	assertPDRIDs([]uint16{mainDL}, releaseRequest.createPDR)
+	assertPDRIDs(splitPDRs, releaseRequest.removePDR)
+	require.False(t, e.sm.NrdcIndicator)
+	require.Equal(t, smf_context.Active, e.sm.State())
+}
+
+func TestReleaseSplitWithDifferentAccessUPFsOnOneBearer(t *testing.T) {
+	e, upf := newFTEIDTestEnvWithAccessPaths(t, nil, false, true)
+	require.True(t, e.activate(t))
+	e.sm.SetState(smf_context.Active)
+	e.sm.NrdcIndicator = true
+	defaultNode := e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
+	e.sm.Tunnel.AddDataPath(modIndTestDataPath(defaultNode.UPF, 20, 101, 3, smf_context.RULE_REMOVE))
+	upf.requests = nil
+	rec := e.sendModifyIndication(t, &ngapie.PDUSessionResourceModifyIndicationTransfer{
+		DLQosFlowPerTNLInformation: modIndQosFlowPerTNL("10.100.0.5", 0x42, 2),
+	})
+	e.requireModifyIndicationUnsuccessful(t, rec)
+	require.True(t, e.sm.NrdcIndicator)
+	require.Empty(t, upf.requests)
 }

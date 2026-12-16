@@ -328,11 +328,11 @@ func BuildPDUSessionResourceModifyConfirmTransfer(
 	tunnel *UPTunnel,
 	localULTeid uint32,
 ) ([]byte, error) {
-	qosList, err := qosFlowModifyConfirmList(tunnel)
+	qosList, owner, err := modifyConfirmFlows(tunnel)
 	if err != nil {
 		return nil, err
 	}
-	ul, err := upfEndOfTunnel(ctx, tunnel, UplinkChooseID, localULTeid)
+	ul, err := upfEndOfTunnel(ctx, owner, UplinkChooseID, localULTeid)
 	if err != nil {
 		return nil, err
 	}
@@ -350,15 +350,15 @@ func BuildPDUSessionResourceModifyConfirmTransfer(
 // TS 38.413 8.2.5.2, 9.3.4.7: a split keeps the session's own tunnel in UL NG-U UP TNL
 // Information, and its tunnel to the secondary node is the Additional NG-U UP TNL Information.
 func BuildPDUSessionResourceModifyConfirmTransferOfASplit(ctx *SMContext) ([]byte, error) {
-	qosList, err := qosFlowModifyConfirmList(ctx.DCTunnel)
+	qosList, owner, err := modifyConfirmFlows(ctx.DCTunnel)
 	if err != nil {
 		return nil, err
 	}
-	ul, err := upfEndOfTunnel(ctx, ctx.Tunnel, UplinkChooseID, ctx.LocalULTeid)
+	ul, err := upfEndOfTunnel(ctx, ctx.Tunnel.ANNode(), UplinkChooseID, ctx.LocalULTeid)
 	if err != nil {
 		return nil, err
 	}
-	splitUL, err := upfEndOfTunnel(ctx, ctx.DCTunnel, SplitUplinkChooseID, ctx.LocalULTeidForSplitPDUSession)
+	splitUL, err := upfEndOfTunnel(ctx, owner, SplitUplinkChooseID, ctx.LocalULTeidForSplitPDUSession)
 	if err != nil {
 		return nil, err
 	}
@@ -381,16 +381,20 @@ func BuildPDUSessionResourceModifyConfirmTransferOfASplit(ctx *SMContext) ([]byt
 	return buf, nil
 }
 
-// CheckModifyConfirm returns why the Modify Confirm Transfer of tunnel cannot
-// be built, before its UPF answered: it has no QoS flow to confirm.
-func CheckModifyConfirm(tunnel *UPTunnel) error {
-	_, err := qosFlowModifyConfirmList(tunnel)
-	return err
+// SplitUPFChoosesFTEID checks the split before sending its PFCP modifications.
+func SplitUPFChoosesFTEID(tunnel *UPTunnel) (bool, error) {
+	_, owner, err := modifyConfirmFlows(tunnel)
+	if err != nil {
+		return false, err
+	}
+	return owner.UPF.AllocatesFTEID(), nil
 }
 
-// qosFlowModifyConfirmList is the QoS Flow Modify Confirm List of the
-// non-default QoS flows of tunnel.
-func qosFlowModifyConfirmList(tunnel *UPTunnel) (*ngapie.QosFlowModifyConfirmList, error) {
+// TS 38.413 V17.15.0, 8.2.5.2: the uplink endpoint corresponds to the
+// associated flows. SMF encodes one endpoint for the moved flows, so it
+// cannot confirm flows with different access UPFs on that bearer.
+func modifyConfirmFlows(tunnel *UPTunnel) (*ngapie.QosFlowModifyConfirmList, *DataPathNode, error) {
+	var owner *DataPathNode
 	qosList := new(ngapie.QosFlowModifyConfirmList)
 	for _, dataPath := range tunnel.DataPathPool {
 		if dataPath.Activated {
@@ -406,6 +410,10 @@ func qosFlowModifyConfirmList(tunnel *UPTunnel) (*ngapie.QosFlowModifyConfirmLis
 				if qer.QFI == nil {
 					continue
 				}
+				if owner != nil && owner.GetNodeIP() != ANUPF.GetNodeIP() {
+					return nil, nil, fmt.Errorf("multiple access UPFs for one QoS flow transfer")
+				}
+				owner = ANUPF
 				qosList.List = append(qosList.List, ngapie.QosFlowModifyConfirmItem{
 					QosFlowIdentifier: &ngapie.QosFlowIdentifier{
 						Value: int64(qer.QFI.QFI),
@@ -417,29 +425,28 @@ func qosFlowModifyConfirmList(tunnel *UPTunnel) (*ngapie.QosFlowModifyConfirmLis
 	// TS 38.413 9.3.4.7: the QoS Flow Modify Confirm List is mandatory and
 	// holds 1..maxnoofQoSFlows items; an empty list cannot be encoded.
 	if len(qosList.List) == 0 {
-		return nil, fmt.Errorf("no QoS flow to confirm on this tunnel")
+		return nil, nil, fmt.Errorf("no QoS flow to confirm on this tunnel")
 	}
-	return qosList, nil
+	return qosList, owner, nil
 }
 
 // upfEndOfTunnel is the UPF's end of tunnel, at its AN UPF, with the TEID
 // localULTeid; or, at a UPF that allocates the F-TEIDs, the F-TEID that it
 // chose for the PDRs that asked with chooseID.
 func upfEndOfTunnel(
-	ctx *SMContext, tunnel *UPTunnel, chooseID uint8, localULTeid uint32,
+	ctx *SMContext, anUPF *DataPathNode, chooseID uint8, localULTeid uint32,
 ) (*ngapie.UPTransportLayerInformation, error) {
-	ANUPF := tunnel.ANNode()
-	if ANUPF == nil {
+	if anUPF == nil {
 		return nil, fmt.Errorf("no data path for the UL NG-U UP TNL Information")
 	}
-	if ANUPF.UPF.AllocatesFTEID() {
-		return chosenUPFEnd(ctx, ANUPF.UPF, chooseID)
+	if anUPF.UPF.AllocatesFTEID() {
+		return chosenUPFEnd(ctx, anUPF.UPF, chooseID)
 	}
 	teidOct := make([]byte, 4)
 	binary.BigEndian.PutUint32(teidOct, localULTeid)
 	return &ngapie.UPTransportLayerInformation{
 		Choice: &ngapie.GTPTunnel{
-			TransportLayerAddress: ipv4AddressToNgap(ANUPF.UPF.NodeID.ResolveNodeIdToIp().String()),
+			TransportLayerAddress: ipv4AddressToNgap(anUPF.UPF.NodeID.ResolveNodeIdToIp().String()),
 			GTPTEID: &ngapie.GTPTEID{
 				Value: teidOct,
 			},

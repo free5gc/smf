@@ -444,9 +444,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	// Set at a UPF that chooses the split tunnel's F-TEID, which the Modify
 	// Confirm Transfer of the split carries: it is built after its answer.
 	var splitConfirmAfterPFCP bool
-	// The rules of a split, or of its end, at the UPFs after the AN UPF on
-	// the split tunnel's path, by UPF.
-	var splitRules map[string]*PFCPState
+	pathRules := make(map[string]*PFCPState)
 	// Set by an accepted PDU Session Resource Modify Indication: puts back the
 	// split state the indication found if the UPF refuses the N4 update.
 	var restoreSplitState func()
@@ -756,8 +754,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				DLPDR.State = smf_context.RULE_UPDATE
 				DLPDR.FAR.State = smf_context.RULE_UPDATE
 
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
+				pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
 			}
 		}
 
@@ -765,14 +762,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			HandlePDUSessionResourceSetupResponseTransfer(relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
 			smContext.Log.Errorf("Handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
 		} else if smContext.NrdcIndicator {
-			for _, pdr := range pdrList {
-				// Remove all PDRs and FARs except the default PDR
-				if pdr.Precedence != 255 {
-					pdr.State = smf_context.RULE_REMOVE
-					for _, far := range farList {
-						if far == pdr.FAR {
-							far.State = smf_context.RULE_REMOVE
-						}
+			for _, rules := range pathRules {
+				for _, pdr := range rules.pdrList {
+					// Remove all PDRs and FARs except the default PDR.
+					if pdr.Precedence != 255 {
+						pdr.State = smf_context.RULE_REMOVE
+						pdr.FAR.State = smf_context.RULE_REMOVE
 					}
 				}
 			}
@@ -809,17 +804,13 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 					ULPDR.State = smf_context.RULE_INITIAL
 					ULPDR.FAR.State = smf_context.RULE_INITIAL
 
-					pdrList = append(pdrList, DLPDR)
-					farList = append(farList, DLPDR.FAR)
-
-					pdrList = append(pdrList, ULPDR)
-					farList = append(farList, ULPDR.FAR)
-
-					urrList = append(urrList, ULPDR.URR...)
-					urrList = append(urrList, DLPDR.URR...)
+					rules := pfcpStateForNode(pathRules, ANUPF)
+					rules.addPDRs(DLPDR, ULPDR)
+					rules.urrList = append(rules.urrList, ULPDR.URR...)
+					rules.urrList = append(rules.urrList, DLPDR.URR...)
 				}
 			}
-			splitRules = splitPathRules(tunnel, dcTunnel, true)
+			addSplitPathRules(pathRules, tunnel, dcTunnel, true)
 		}
 		p.reportQosFlowFailures(smContext)
 		sendPFCPModification = true
@@ -876,8 +867,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 					DLPDR.State = smf_context.RULE_INITIAL
 					DLPDR.FAR.State = smf_context.RULE_INITIAL
 
-					pdrList = append(pdrList, DLPDR)
-					farList = append(farList, DLPDR.FAR)
+					pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
 				}
 			}
 
@@ -896,15 +886,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 					DLPDR.State = smf_context.RULE_REMOVE
 					DLPDR.FAR.State = smf_context.RULE_REMOVE
 
-					pdrList = append(pdrList, ULPDR)
-					farList = append(farList, ULPDR.FAR)
-
-					pdrList = append(pdrList, DLPDR)
-					farList = append(farList, DLPDR.FAR)
+					pfcpStateForNode(pathRules, ANUPF).addPDRs(ULPDR, DLPDR)
 				}
 			}
 
-			splitRules = splitPathRules(tunnel, dcTunnel, false)
+			addSplitPathRules(pathRules, tunnel, dcTunnel, false)
 
 			// re-initialize DCTunnel
 			smContext.DCTunnel = smf_context.NewUPTunnel()
@@ -930,10 +916,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				// apply the rules on DCTunnel
 				if err = smContext.ApplyDcPccRulesOnDcTunnel(); err != nil {
 					smContext.Log.Errorf("ApplyDcPccRulesOnDcTunnel failed: %+v", err)
-				} else if splitConfirmAfterPFCP = splitFTEIDChosenByUPF(smContext.DCTunnel); splitConfirmAfterPFCP {
-					err = smf_context.CheckModifyConfirm(smContext.DCTunnel)
 				} else {
-					n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext)
+					splitConfirmAfterPFCP, err = smf_context.SplitUPFChoosesFTEID(smContext.DCTunnel)
+					if err == nil && !splitConfirmAfterPFCP {
+						n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext)
+					}
 				}
 				if err != nil {
 					sendPFCPModification = false
@@ -968,14 +955,10 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 							ULPDR.State = smf_context.RULE_INITIAL
 							ULPDR.FAR.State = smf_context.RULE_INITIAL
 
-							pdrList = append(pdrList, DLPDR)
-							farList = append(farList, DLPDR.FAR)
-
-							pdrList = append(pdrList, ULPDR)
-							farList = append(farList, ULPDR.FAR)
-
-							urrList = append(urrList, ULPDR.URR...)
-							urrList = append(urrList, DLPDR.URR...)
+							rules := pfcpStateForNode(pathRules, ANUPF)
+							rules.addPDRs(DLPDR, ULPDR)
+							rules.urrList = append(rules.urrList, ULPDR.URR...)
+							rules.urrList = append(rules.urrList, DLPDR.URR...)
 						}
 					}
 
@@ -991,12 +974,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 							DLPDR.State = smf_context.RULE_REMOVE
 							DLPDR.FAR.State = smf_context.RULE_REMOVE
 
-							pdrList = append(pdrList, DLPDR)
-							farList = append(farList, DLPDR.FAR)
-							urrList = append(urrList, DLPDR.URR...)
+							rules := pfcpStateForNode(pathRules, ANUPF)
+							rules.addPDRs(DLPDR)
+							rules.urrList = append(rules.urrList, DLPDR.URR...)
 						}
 					}
-					splitRules = splitPathRules(tunnel, dcTunnel, true)
+					addSplitPathRules(pathRules, tunnel, dcTunnel, true)
 					smContext.NrdcIndicator, sendPFCPModification = true, true
 					restoreSplitState = func() {
 						smContext.NrdcIndicator, smContext.DCTunnel = false, smf_context.NewUPTunnel()
@@ -1287,7 +1270,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		if sendPFCPModification {
 			pfcpResponseStatus = p.updateAnUpfPfcpSession(smContext, pdrList, farList, barList, qerList, urrList,
-				splitRules)
+				pathRules)
 		}
 
 		switch pfcpResponseStatus {
@@ -1409,13 +1392,6 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// So, local release smCtx and notify AMF after sending PDUSessionResourceReleaseCommand
 		p.queueSMContextRelease(smContext, true)
 	}
-}
-
-// splitFTEIDChosenByUPF reports whether the AN UPF of the split tunnel chooses
-// its F-TEIDs (TS 29.244 5.5.1).
-func splitFTEIDChosenByUPF(dcTunnel *smf_context.UPTunnel) bool {
-	anNode := dcTunnel.ANNode()
-	return anNode != nil && anNode.UPF.AllocatesFTEID()
 }
 
 // rejectPDUSessionResourceModifyIndication answers a PDU Session Resource
