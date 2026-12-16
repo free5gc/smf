@@ -45,51 +45,52 @@ func gtpTunnelFromUPTransport(upInfo *ngapie.UPTransportLayerInformation) *ngapi
 	return nil
 }
 
-func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) error {
-	resourceSetupResponseTransfer := ngapie.PDUSessionResourceSetupResponseTransfer{}
+type SetupResponse struct {
+	primary    *ngapie.GTPTunnel
+	additional *ngapie.GTPTunnel
+	failed     *ngapie.QosFlowListWithCause
+}
 
-	err := ngapie.UnmarshalBinary(b, &resourceSetupResponseTransfer)
-	if err != nil {
-		return err
+// DecodeSetupResponse validates both tunnel choices before any rules are changed.
+func DecodeSetupResponse(b []byte) (*SetupResponse, error) {
+	var transfer ngapie.PDUSessionResourceSetupResponseTransfer
+	if err := ngapie.UnmarshalBinary(b, &transfer); err != nil {
+		return nil, err
 	}
 
-	QosFlowPerTNLInformation := resourceSetupResponseTransfer.DLQosFlowPerTNLInformation
-	var DCQosFlowPerTNLInformationItem ngapie.QosFlowPerTNLInformationItem
-	DCQosFlowPerTNLInformation := resourceSetupResponseTransfer.AdditionalDLQosFlowPerTNLInformation
-	if DCQosFlowPerTNLInformation != nil && len(DCQosFlowPerTNLInformation.List) > 0 {
-		ctx.NrdcIndicator = true
-		DCQosFlowPerTNLInformationItem = DCQosFlowPerTNLInformation.List[0]
+	rsp := &SetupResponse{
+		primary: gtpTunnelFromUPTransport(transfer.DLQosFlowPerTNLInformation.UPTransportLayerInformation),
+		failed:  transfer.QosFlowFailedToSetupList,
 	}
-
-	GTPTunnel := gtpTunnelFromUPTransport(QosFlowPerTNLInformation.UPTransportLayerInformation)
-	if GTPTunnel == nil {
-		return errors.New("resourceSetupResponseTransfer.QosFlowPerTNLInformation.UPTransportLayerInformation.Choice")
+	if rsp.primary == nil {
+		return nil, errors.New("missing GTP tunnel in DL QoS flow information")
 	}
-	DCGTPTunnel := &ngapie.GTPTunnel{}
-	if ctx.NrdcIndicator {
-		DCGTPTunnel = gtpTunnelFromUPTransport(
-			DCQosFlowPerTNLInformationItem.QosFlowPerTNLInformation.UPTransportLayerInformation)
-		if DCGTPTunnel == nil {
-			return errors.New(
-				"resourceSetupResponseTransfer.AdditionalQosFlowPerTNLInformation." +
-					"QosFlowPerTNLInformation.UPTransportLayerInformation.Choice")
+	if extra := transfer.AdditionalDLQosFlowPerTNLInformation; extra != nil && len(extra.List) > 0 {
+		rsp.additional = gtpTunnelFromUPTransport(extra.List[0].QosFlowPerTNLInformation.UPTransportLayerInformation)
+		if rsp.additional == nil {
+			return nil, errors.New("missing GTP tunnel in additional DL QoS flow information")
 		}
 	}
+	return rsp, nil
+}
 
+// Apply installs the AN endpoints after the downlink FARs have been prepared.
+func (rsp *SetupResponse) Apply(ctx *SMContext) {
 	ctx.Tunnel.UpdateANInformation(
-		GTPTunnel.TransportLayerAddress.Value.Bytes,
-		binary.BigEndian.Uint32(GTPTunnel.GTPTEID.Value))
+		rsp.primary.TransportLayerAddress.Value.Bytes,
+		binary.BigEndian.Uint32(rsp.primary.GTPTEID.Value))
+	ctx.NrdcIndicator = rsp.additional != nil
 	if ctx.NrdcIndicator {
 		ctx.DCTunnel.UpdateANInformation(
-			DCGTPTunnel.TransportLayerAddress.Value.Bytes,
-			binary.BigEndian.Uint32(DCGTPTunnel.GTPTEID.Value))
+			rsp.additional.TransportLayerAddress.Value.Bytes,
+			binary.BigEndian.Uint32(rsp.additional.GTPTEID.Value))
 	}
 
 	ctx.UpCnxState = models.Smf_PDUSess_UpCnxState_ACTIVATED
 	for _, qos := range ctx.AdditionalQosFlows {
 		qos.State = QoSFlowSet
 	}
-	if failedList := resourceSetupResponseTransfer.QosFlowFailedToSetupList; failedList != nil {
+	if failedList := rsp.failed; failedList != nil {
 		for _, item := range failedList.List {
 			qfi := uint8(item.QosFlowIdentifier.Value)
 			logger.PduSessLog.Warnf("PDU Session Resource Setup QFI[%d] %s", qfi, strNgapCause(item.Cause))
@@ -99,7 +100,6 @@ func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) err
 			ctx.recordFailedQosFlow(qfi, false)
 		}
 	}
-	return nil
 }
 
 func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) error {
