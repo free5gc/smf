@@ -485,6 +485,54 @@ func TestDeletingTIURRStopsTimersButKeepsFinalChargingIdentity(t *testing.T) {
 	require.Empty(t, sm.UrrTable[upfID])
 }
 
+func TestBuildMultiUnitUsageChecksReportingUPF(t *testing.T) {
+	const (
+		upfA  = "ac74c278-b8fe-4e54-a434-00915a9ca8c1"
+		upfB  = "ce40d8b3-8686-4e67-bd94-5e95695bc3cb"
+		final = models.Chf_ConvCharging_TriggerType_FINAL
+	)
+	sm := &smf_context.SMContext{
+		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
+			1: {RatingGroup: 5, UpfId: upfA},
+			2: {RatingGroup: 5, UpfId: upfB},
+			3: {RatingGroup: 5},
+		},
+	}
+	mismatch := smf_context.UsageReport{UrrId: 1, UpfId: upfB, ReportTpye: final, TotalVolume: 100}
+	t.Run("mismatch only", func(t *testing.T) {
+		require.Empty(t, buildMultiUnitUsage(sm, []smf_context.UsageReport{mismatch}))
+	})
+
+	for _, tc := range []struct {
+		name    string
+		reports []smf_context.UsageReport
+		wantUPF string
+	}{
+		{"same group and reporting UPF", []smf_context.UsageReport{
+			mismatch, {UrrId: 2, UpfId: upfB, ReportTpye: final, TotalVolume: 20},
+		}, upfB},
+		{"missing reporter", []smf_context.UsageReport{
+			{UrrId: 1, ReportTpye: final, TotalVolume: 20},
+		}, upfA},
+		{"missing owner", []smf_context.UsageReport{
+			{UrrId: 3, UpfId: upfB, ReportTpye: final, TotalVolume: 20},
+		}, upfB},
+		{"both missing", []smf_context.UsageReport{
+			{UrrId: 3, ReportTpye: final, TotalVolume: 20},
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := buildMultiUnitUsage(sm, tc.reports)
+			require.Len(t, usage, 1)
+			require.Equal(t, int32(5), usage[0].RatingGroup)
+			require.Equal(t, tc.wantUPF, usage[0].UPFID)
+			require.Len(t, usage[0].UsedUnitContainer, 1)
+			require.Equal(t, uint64(20), usage[0].UsedUnitContainer[0].TotalVolume)
+			require.Nil(t, usage[0].RequestedUnit)
+		})
+	}
+}
+
 func TestStaticAnchorsKeepSeparateChargingUPFIdentity(t *testing.T) {
 	sm := &smf_context.SMContext{
 		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
