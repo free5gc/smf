@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -327,8 +329,9 @@ func BuildPDUSessionResourceModifyConfirmTransfer(
 	ctx *SMContext,
 	tunnel *UPTunnel,
 	localULTeid uint32,
+	qfis map[uint8]bool,
 ) ([]byte, error) {
-	qosList, owner, err := modifyConfirmFlows(tunnel)
+	qosList, owner, err := modifyConfirmFlows(tunnel, qfis)
 	if err != nil {
 		return nil, err
 	}
@@ -349,8 +352,8 @@ func BuildPDUSessionResourceModifyConfirmTransfer(
 
 // TS 38.413 8.2.5.2, 9.3.4.7: a split keeps the session's own tunnel in UL NG-U UP TNL
 // Information, and its tunnel to the secondary node is the Additional NG-U UP TNL Information.
-func BuildPDUSessionResourceModifyConfirmTransferOfASplit(ctx *SMContext) ([]byte, error) {
-	qosList, owner, err := modifyConfirmFlows(ctx.DCTunnel)
+func BuildPDUSessionResourceModifyConfirmTransferOfASplit(ctx *SMContext, qfis map[uint8]bool) ([]byte, error) {
+	qosList, owner, err := modifyConfirmFlows(ctx.DCTunnel, qfis)
 	if err != nil {
 		return nil, err
 	}
@@ -382,50 +385,42 @@ func BuildPDUSessionResourceModifyConfirmTransferOfASplit(ctx *SMContext) ([]byt
 }
 
 // SplitUPFChoosesFTEID checks the split before sending its PFCP modifications.
-func SplitUPFChoosesFTEID(tunnel *UPTunnel) (bool, error) {
-	_, owner, err := modifyConfirmFlows(tunnel)
+func SplitUPFChoosesFTEID(tunnel *UPTunnel, qfis map[uint8]bool) (bool, error) {
+	_, owner, err := modifyConfirmFlows(tunnel, qfis)
 	if err != nil {
 		return false, err
 	}
 	return owner.UPF.AllocatesFTEID(), nil
 }
 
-// TS 38.413 V17.15.0, 8.2.5.2: the uplink endpoint corresponds to the
-// associated flows. SMF encodes one endpoint for the moved flows, so it
-// cannot confirm flows with different access UPFs on that bearer.
-func modifyConfirmFlows(tunnel *UPTunnel) (*ngapie.QosFlowModifyConfirmList, *DataPathNode, error) {
+// TS 38.413 V17.15.0 §8.2.5.2 and §9.3.4.7: confirm only the flows
+// moved by this indication. SMF supports one endpoint for those flows on
+// the target bearer, so all selected paths must have the same access UPF.
+func modifyConfirmFlows(
+	tunnel *UPTunnel, qfis map[uint8]bool,
+) (*ngapie.QosFlowModifyConfirmList, *DataPathNode, error) {
 	var owner *DataPathNode
-	qosList := new(ngapie.QosFlowModifyConfirmList)
-	for _, dataPath := range tunnel.DataPathPool {
-		if dataPath.Activated {
-			ANUPF := dataPath.FirstDPNode
-			DLPDR := ANUPF.DownLinkTunnel.PDR
-			// The flow we move to secondary gNB will not include precedence=255(default flow).
-			// So we do not need to send the flow QFI to RAN
-			if DLPDR.Precedence == 255 {
-				continue
-			}
-
-			for _, qer := range DLPDR.QER {
-				if qer.QFI == nil {
-					continue
-				}
-				if owner != nil && owner.GetNodeIP() != ANUPF.GetNodeIP() {
-					return nil, nil, fmt.Errorf("multiple access UPFs for one QoS flow transfer")
-				}
-				owner = ANUPF
-				qosList.List = append(qosList.List, ngapie.QosFlowModifyConfirmItem{
-					QosFlowIdentifier: &ngapie.QosFlowIdentifier{
-						Value: int64(qer.QFI.QFI),
-					},
-				})
-			}
+	confirmed := make(map[uint8]bool)
+	for _, path := range tunnel.DataPathPool {
+		qfi, ok := path.SplitQFI()
+		if !ok || !qfis[qfi] {
+			continue
 		}
+		node := path.FirstDPNode
+		if owner != nil && owner.GetNodeIP() != node.GetNodeIP() {
+			return nil, nil, fmt.Errorf("multiple access UPFs for one QoS flow transfer")
+		}
+		owner = node
+		confirmed[qfi] = true
 	}
-	// TS 38.413 9.3.4.7: the QoS Flow Modify Confirm List is mandatory and
-	// holds 1..maxnoofQoSFlows items; an empty list cannot be encoded.
-	if len(qosList.List) == 0 {
-		return nil, nil, fmt.Errorf("no QoS flow to confirm on this tunnel")
+	if len(confirmed) == 0 || len(confirmed) != len(qfis) {
+		return nil, nil, fmt.Errorf("missing data path for one or more requested QoS flows")
+	}
+	qosList := new(ngapie.QosFlowModifyConfirmList)
+	for _, qfi := range slices.Sorted(maps.Keys(confirmed)) {
+		qosList.List = append(qosList.List, ngapie.QosFlowModifyConfirmItem{
+			QosFlowIdentifier: &ngapie.QosFlowIdentifier{Value: int64(qfi)},
+		})
 	}
 	return qosList, owner, nil
 }

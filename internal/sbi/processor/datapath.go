@@ -1007,6 +1007,49 @@ func addSplitPathRules(rules map[string]*PFCPState, tunnel, dcTunnel *smf_contex
 	}
 }
 
+// addQoSMobilityRules changes the rules for the requested QFIs at each
+// involved UPF (TS 23.502 V17.15.0 §4.14.1 step 3 and TS 29.244 V17.10.0
+// §5.6.3). The original uplink rules stay installed. The transferred flows
+// use the secondary uplink and downlink until they return to the master.
+func addQoSMobilityRules(rules map[string]*PFCPState, master, secondary *smf_context.UPTunnel,
+	qfis map[uint8]bool, split bool,
+) {
+	masterState, secondaryState := smf_context.RULE_REMOVE, smf_context.RULE_INITIAL
+	if !split {
+		masterState, secondaryState = smf_context.RULE_INITIAL, smf_context.RULE_REMOVE
+	}
+	for _, path := range master.DataPathPool {
+		if !path.CarriesSplitQFI(qfis) {
+			continue
+		}
+		node := path.FirstDPNode
+		dl := node.DownLinkTunnel.PDR
+		dl.State, dl.FAR.State = masterState, masterState
+		state := pfcpStateForNode(rules, node)
+		state.addPDRs(dl)
+		if split {
+			state.urrList = append(state.urrList, dl.URR...)
+		}
+		addPathRules(rules, path, masterState, false)
+	}
+	for _, path := range secondary.DataPathPool {
+		if !path.CarriesSplitQFI(qfis) {
+			continue
+		}
+		node := path.FirstDPNode
+		state := pfcpStateForNode(rules, node)
+		for _, pdr := range []*smf_context.PDR{node.DownLinkTunnel.PDR, node.UpLinkTunnel.PDR} {
+			pdr.State, pdr.FAR.State = secondaryState, secondaryState
+			if split {
+				pdr.FAR.ApplyAction = pfcptype.ApplyAction{Forw: true}
+				state.urrList = append(state.urrList, pdr.URR...)
+			}
+			state.addPDRs(pdr)
+		}
+		addPathRules(rules, path, secondaryState, true)
+	}
+}
+
 func pfcpStateForNode(rules map[string]*PFCPState, node *smf_context.DataPathNode) *PFCPState {
 	ip := node.GetNodeIP()
 	state := rules[ip]

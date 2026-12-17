@@ -444,6 +444,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	// Set at a UPF that chooses the split tunnel's F-TEID, which the Modify
 	// Confirm Transfer of the split carries: it is built after its answer.
 	var splitConfirmAfterPFCP bool
+	var movedQFIs map[uint8]bool
 	pathRules := make(map[string]*PFCPState)
 	// Set by an accepted PDU Session Resource Modify Indication: puts back the
 	// split state the indication found if the UPF refuses the N4 update.
@@ -771,7 +772,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 					}
 				}
 			}
-			if err = smContext.ApplyDcPccRulesOnDcTunnel(); err != nil {
+			if err = smContext.ApplyDcPccRulesOnDcTunnel(nil); err != nil {
 				smContext.Log.Errorf("ApplyDcPccRulesOnDcTunnel failed: %+v", err)
 			}
 			for _, dataPath := range dcTunnel.DataPathPool {
@@ -833,170 +834,51 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		}
 		p.reportQosFlowFailures(smContext)
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND:
-		// This handler only processes changes in the number of tunnels:
-		// 1. Single tunnel to dual tunnels (1->2)
-		// 2. Dual tunnels to single tunnel (2->1)
-		// Does NOT handle modifications between same number of tunnels (1->1 or 2->2). It doesn't make sense.
-
-		// After check the smContext is active, change it to modification pending
 		smContext.CheckState(smf_context.Active)
 		smContext.SetState(smf_context.ModificationPending)
+		movedQFIs, err = smf_context.HandlePDUSessionResourceModifyIndicationTransfer(
+			relatedBytes(body.BinaryDataN2SmInformation), smContext)
+		if err != nil {
+			p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
+			return
+		}
 
-		// The Modify Confirm Transfer is built before any rule is changed, so
-		// that an indication the SMF cannot confirm leaves the session as it is.
 		var n2CfmBuf []byte
 		if smContext.NrdcIndicator {
-			smContext.Log.Infof("Both tunnels are active - Tunnel TEID: %d, DCTunnel TEID: %d",
-				smContext.Tunnel.ANInformation.TEID, smContext.DCTunnel.ANInformation.TEID)
-
-			if n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransfer(
-				smContext, smContext.Tunnel, smContext.LocalULTeid); err != nil {
+			n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransfer(
+				smContext, tunnel, smContext.LocalULTeid, movedQFIs)
+			if err != nil {
 				p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
 				return
 			}
-
-			// avtivate the rules for specified QoS traffic on Tunnel
-			for _, dataPath := range tunnel.DataPathPool {
-				if dataPath.Activated {
-					ANUPF := dataPath.FirstDPNode
-					DLPDR := ANUPF.DownLinkTunnel.PDR
-					if DLPDR.Precedence == 255 {
-						continue
-					}
-
-					DLPDR.State = smf_context.RULE_INITIAL
-					DLPDR.FAR.State = smf_context.RULE_INITIAL
-
-					pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
-				}
-			}
-
-			// remove the rules on DCTunnel
-			for _, dataPath := range dcTunnel.DataPathPool {
-				if dataPath.Activated {
-					ANUPF := dataPath.FirstDPNode
-					ULPDR := ANUPF.UpLinkTunnel.PDR
-					DLPDR := ANUPF.DownLinkTunnel.PDR
-					if DLPDR.Precedence == 255 {
-						continue
-					}
-
-					ULPDR.State = smf_context.RULE_REMOVE
-					ULPDR.FAR.State = smf_context.RULE_REMOVE
-					DLPDR.State = smf_context.RULE_REMOVE
-					DLPDR.FAR.State = smf_context.RULE_REMOVE
-
-					pfcpStateForNode(pathRules, ANUPF).addPDRs(ULPDR, DLPDR)
-				}
-			}
-
-			addSplitPathRules(pathRules, tunnel, dcTunnel, false)
-
-			// re-initialize DCTunnel
+			addQoSMobilityRules(pathRules, tunnel, dcTunnel, movedQFIs, false)
 			smContext.DCTunnel = smf_context.NewUPTunnel()
-			smContext.NrdcIndicator, sendPFCPModification = false, true
+			smContext.NrdcIndicator = false
 			restoreSplitState = func() { smContext.NrdcIndicator, smContext.DCTunnel = true, dcTunnel }
-
-			smContext.Log.Infoln("Release DCTunnel")
 		} else {
-			smContext.Log.Infof("Only master tunnel is active - Tunnel TEID: %d", smContext.Tunnel.ANInformation.TEID)
-
-			// handle the PDU session resource modify indication transfer message
-			if err = smf_context.HandlePDUSessionResourceModifyIndicationTransfer(
-				relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
-				smContext.Log.Errorf("Handle PDUSessionResourceModifyIndicationTransfer failed: %+v", err)
-				sendPFCPModification = false
-			} else if !smContext.NrdcIndicator {
-				// Without the Additional DL QoS Flow per TNL Information IE the
-				// indication does not split the session (1->1), which this
-				// handler does not support (TS 38.413 8.2.5.2 "if accepted").
-				err = errors.New("no Additional DL QoS Flow per TNL Information: the PDU session is not split")
-				sendPFCPModification = false
-			} else {
-				// apply the rules on DCTunnel
-				if err = smContext.ApplyDcPccRulesOnDcTunnel(); err != nil {
-					smContext.Log.Errorf("ApplyDcPccRulesOnDcTunnel failed: %+v", err)
-				} else {
-					splitConfirmAfterPFCP, err = smf_context.SplitUPFChoosesFTEID(smContext.DCTunnel)
-					if err == nil && !splitConfirmAfterPFCP {
-						n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext)
-					}
-				}
-				if err != nil {
-					sendPFCPModification = false
-				} else {
-					// append the rules on DCTunnel
-					for _, dataPath := range dcTunnel.DataPathPool {
-						if dataPath.Activated {
-							ANUPF := dataPath.FirstDPNode
-							ULPDR := ANUPF.UpLinkTunnel.PDR
-							DLPDR := ANUPF.DownLinkTunnel.PDR
-							if DLPDR.Precedence == 255 {
-								continue
-							}
-
-							ULPDR.FAR.ApplyAction = pfcptype.ApplyAction{
-								Buff: false,
-								Drop: false,
-								Dupl: false,
-								Forw: true,
-								Nocp: false,
-							}
-							DLPDR.FAR.ApplyAction = pfcptype.ApplyAction{
-								Buff: false,
-								Drop: false,
-								Dupl: false,
-								Forw: true,
-								Nocp: false,
-							}
-
-							DLPDR.State = smf_context.RULE_INITIAL
-							DLPDR.FAR.State = smf_context.RULE_INITIAL
-							ULPDR.State = smf_context.RULE_INITIAL
-							ULPDR.FAR.State = smf_context.RULE_INITIAL
-
-							rules := pfcpStateForNode(pathRules, ANUPF)
-							rules.addPDRs(DLPDR, ULPDR)
-							rules.urrList = append(rules.urrList, ULPDR.URR...)
-							rules.urrList = append(rules.urrList, DLPDR.URR...)
-						}
-					}
-
-					// remove the rules for specified QoS traffic on Tunnel
-					for _, dataPath := range tunnel.DataPathPool {
-						if dataPath.Activated {
-							ANUPF := dataPath.FirstDPNode
-							DLPDR := ANUPF.DownLinkTunnel.PDR
-							if DLPDR.Precedence == 255 {
-								continue
-							}
-
-							DLPDR.State = smf_context.RULE_REMOVE
-							DLPDR.FAR.State = smf_context.RULE_REMOVE
-
-							rules := pfcpStateForNode(pathRules, ANUPF)
-							rules.addPDRs(DLPDR)
-							rules.urrList = append(rules.urrList, DLPDR.URR...)
-						}
-					}
-					addSplitPathRules(pathRules, tunnel, dcTunnel, true)
-					smContext.NrdcIndicator, sendPFCPModification = true, true
-					restoreSplitState = func() {
-						smContext.NrdcIndicator, smContext.DCTunnel = false, smf_context.NewUPTunnel()
-					}
-
-					smContext.Log.Infoln("Activate DCTunnel")
-				}
-			}
-			if !sendPFCPModification {
-				// No rule was changed and nothing was sent to the UPF: drop the
-				// split state the steps above may have set up.
+			restoreSplitState = func() {
 				smContext.NrdcIndicator = false
 				smContext.DCTunnel = smf_context.NewUPTunnel()
+				clear(smContext.DCPCCRules)
+			}
+			if err = smContext.ApplyDcPccRulesOnDcTunnel(movedQFIs); err == nil {
+				splitConfirmAfterPFCP, err = smf_context.SplitUPFChoosesFTEID(dcTunnel, movedQFIs)
+				if err == nil && !splitConfirmAfterPFCP {
+					n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext, movedQFIs)
+				}
+			}
+			if err != nil {
+				for _, path := range dcTunnel.DataPathPool {
+					path.DeactivateDcTunnelAndPDR(smContext)
+				}
+				restoreSplitState()
 				p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
 				return
 			}
+			addQoSMobilityRules(pathRules, tunnel, dcTunnel, movedQFIs, true)
+			smContext.NrdcIndicator = true
 		}
+		sendPFCPModification = true
 
 		smContext.SetState(smf_context.PFCPModification)
 		response.BinaryDataN2SmInformation = related("PDU_RES_MOD_CFM", n2CfmBuf)
@@ -1058,18 +940,19 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 		}
 
+		splitQFIs := dcTunnel.SplitQFIs()
 		for _, dataPath := range tunnel.DataPathPool {
 			if dataPath.Activated {
 				ANUPF := dataPath.FirstDPNode
 				DLPDR := ANUPF.DownLinkTunnel.PDR
 
-				// skip the specified QoS traffic rules on Tunnel if DC is activated
-				if smContext.NrdcIndicator && DLPDR.Precedence != 255 {
+				// TS 38.413 V17.15.0 §8.4.4.2: update the endpoint of
+				// the flows still using the master bearer.
+				if smContext.NrdcIndicator && dataPath.CarriesSplitQFI(splitQFIs) {
 					continue
 				}
 
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
+				pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
 			}
 		}
 
@@ -1083,8 +966,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 					continue
 				}
 
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
+				pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
 			}
 		}
 
@@ -1281,7 +1163,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 			smContext.SetState(smf_context.Active)
 			if splitConfirmAfterPFCP {
-				if n2Buf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext); err != nil {
+				if n2Buf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext, movedQFIs); err != nil {
 					restoreSplitState()
 					p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
 					break
@@ -1289,8 +1171,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				response.BinaryDataN2SmInformation = related("PDU_RES_MOD_CFM", n2Buf)
 			}
 			if restoreSplitState != nil && !smContext.NrdcIndicator {
-				// The split ended: its PDRs are removed, and with them the
-				// F-TEIDs that the UPF chose for them.
+				// The split ended and its rules have been removed by the UPF.
+				for _, path := range dcTunnel.DataPathPool {
+					path.DeactivateDcTunnelAndPDR(smContext)
+				}
+				clear(smContext.DCPCCRules)
+				// F-TEIDs assigned directly to the split PDRs were freed.
 				for _, sessionContext := range smContext.PFCPContext {
 					sessionContext.ForgetSplitFTEIDs()
 				}

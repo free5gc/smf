@@ -901,6 +901,31 @@ func testSplitAcrossN9(t *testing.T, features []byte) {
 	require.Equal(t, map[string]bool{fteidTestUPF: true, fteidTestPSA: true}, upfs)
 }
 
+// addMainQFI3 adds a second non-default QoS flow on the default access UPF.
+func addMainQFI3(t *testing.T, e *modIndTestEnv) {
+	t.Helper()
+	const qosID = "FteidQos3"
+	rule := fteidTestPccRule("FteidPccRule-3", 90, "192.0.2.202")
+	rule.RefQosData = []string{qosID}
+	require.NoError(t, e.sm.ApplyPccRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{rule.PccRuleId: rule},
+		QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{qosID: {
+			QosId: qosID, Var5qi: 9, Arp: &models.Arp{PriorityLevel: 8},
+		}},
+	}))
+	require.Equal(t, uint8(3), e.sm.PCCRules[rule.PccRuleId].QFI)
+}
+
+func withAssociatedQFIs(info *ngapie.QosFlowPerTNLInformation, qfis ...int64) *ngapie.QosFlowPerTNLInformation {
+	info.AssociatedQosFlowList.List = nil
+	for _, qfi := range qfis {
+		info.AssociatedQosFlowList.List = append(info.AssociatedQosFlowList.List, ngapie.AssociatedQosFlowItem{
+			QosFlowIdentifier: &ngapie.QosFlowIdentifier{Value: qfi},
+		})
+	}
+	return info
+}
+
 func TestSplitRulesReachTheirAccessUPF(t *testing.T) {
 	for _, features := range [][]byte{nil, {0x10, 0}} {
 		t.Run(fmt.Sprintf("features %x", features), func(t *testing.T) {
@@ -911,6 +936,7 @@ func TestSplitRulesReachTheirAccessUPF(t *testing.T) {
 
 func testSplitAccessUPF(t *testing.T, features []byte) {
 	e, upf := newFTEIDTestEnvWithAccessPaths(t, features, false, true)
+	addMainQFI3(t, e)
 	require.True(t, e.activate(t))
 	e.sm.SetState(smf_context.Active)
 	const flowRuleID = "FteidPccRule-2"
@@ -918,6 +944,22 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 	require.Equal(t, fteidTestUPF, e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode.GetNodeIP())
 	require.Equal(t, fteidTestPSA, mainPath.GetNodeIP(), "the DNAI routes QFI 2 through the second access UPF")
 	mainDL := mainPath.DownLinkTunnel.PDR.PDRID
+	main3 := e.sm.PCCRules["FteidPccRule-3"].Datapath.FirstDPNode
+	require.Equal(t, fteidTestUPF, main3.GetNodeIP())
+	defaultNode := e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
+	mainRules := func() []smf_context.RuleState {
+		return []smf_context.RuleState{
+			defaultNode.UpLinkTunnel.PDR.State, defaultNode.DownLinkTunnel.PDR.State,
+			defaultNode.DownLinkTunnel.PDR.FAR.State,
+			main3.UpLinkTunnel.PDR.State, main3.DownLinkTunnel.PDR.State,
+			main3.DownLinkTunnel.PDR.FAR.State,
+		}
+	}
+	before := mainRules()
+	assertMainRules := func() {
+		t.Helper()
+		require.Equal(t, before, mainRules())
+	}
 	remoteSEID := e.sm.PFCPContext[fteidTestPSA].RemoteSEID
 
 	checkEndpoint := func(rec *httptest.ResponseRecorder, target string, split bool) {
@@ -926,6 +968,8 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 		require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
 		var confirm ngapie.PDUSessionResourceModifyConfirmTransfer
 		require.NoError(t, ngapie.UnmarshalBinary(rsp.BinaryDataN2SmInformation.Content, &confirm))
+		require.Len(t, confirm.QosFlowModifyConfirmList.List, 1)
+		require.Equal(t, int64(2), confirm.QosFlowModifyConfirmList.List[0].QosFlowIdentifier.Value)
 		info := confirm.ULNGUUPTNLInformation
 		teid := e.sm.LocalULTeid
 		chooseID := smf_context.UplinkChooseID
@@ -951,13 +995,17 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 	}
 
 	upf.requests = nil
-	rec := e.sendModifyIndication(t, modIndSplitTransfer())
+	ind := modIndSplitTransfer()
+	withAssociatedQFIs(ind.DLQosFlowPerTNLInformation, 1, 3)
+	rec := e.sendModifyIndication(t, ind)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Len(t, upf.requests, 1)
 	splitRequest := upf.requests[0]
 	require.Equal(t, fteidTestPSA, splitRequest.upf)
 	require.Equal(t, remoteSEID, splitRequest.remoteSEID)
 	checkEndpoint(rec, splitRequest.upf, true)
+	assertMainRules()
+	require.Len(t, e.sm.DCTunnel.DataPathPool, 1)
 	splitPath := e.sm.DCPCCRules[flowRuleID].Datapath.FirstDPNode
 	require.Equal(t, fteidTestPSA, splitPath.GetNodeIP(), "the moved flow remains on its original UPF")
 	splitPDRs := []uint16{splitPath.UpLinkTunnel.PDR.PDRID, splitPath.DownLinkTunnel.PDR.PDRID}
@@ -976,7 +1024,7 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 
 	upf.requests = nil
 	rec = e.sendModifyIndication(t, &ngapie.PDUSessionResourceModifyIndicationTransfer{
-		DLQosFlowPerTNLInformation: modIndQosFlowPerTNL("10.100.0.5", 0x42, 2),
+		DLQosFlowPerTNLInformation: withAssociatedQFIs(modIndQosFlowPerTNL("10.100.0.5", 0x42, 2), 1, 2, 3),
 	})
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Len(t, upf.requests, 1)
@@ -986,8 +1034,124 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 	checkEndpoint(rec, releaseRequest.upf, false)
 	assertPDRIDs([]uint16{mainDL}, releaseRequest.createPDR)
 	assertPDRIDs(splitPDRs, releaseRequest.removePDR)
+	assertMainRules()
+	require.Equal(t, smf_context.RULE_CREATE, mainPath.DownLinkTunnel.PDR.State)
 	require.False(t, e.sm.NrdcIndicator)
 	require.Equal(t, smf_context.Active, e.sm.State())
+}
+
+// A path switch during a split still updates the non-default flow that is
+// retained on the master bearer, using the corresponding UPF for each bearer.
+func TestPathSwitchDuringSelectedQFISplit(t *testing.T) {
+	e, upf := newFTEIDTestEnvWithAccessPaths(t, nil, false, true)
+	addMainQFI3(t, e)
+	require.True(t, e.activate(t))
+	e.sm.SetState(smf_context.Active)
+	ind := modIndSplitTransfer()
+	withAssociatedQFIs(ind.DLQosFlowPerTNLInformation, 1, 3)
+	rec := e.sendModifyIndication(t, ind)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	upf.requests = nil
+
+	request := &ngapie.PathSwitchRequestTransfer{
+		DLNGUUPTNLInformation: modIndGTPTunnel("10.100.0.6", 0x43),
+		QosFlowAcceptedList:   &ngapie.QosFlowAcceptedList{},
+		IEExtensions: &ngapie.ProtocolExtensionContainerPathSwitchRequestTransferExtIEs{
+			List: []ngapie.PathSwitchRequestTransferExtIEs{{
+				Id:          &ngapie.ProtocolExtensionID{Value: ngapie.ProtocolIEIDAdditionalDLQosFlowPerTNLInformation},
+				Criticality: &ngapie.Criticality{Value: ngapie.CriticalityPresentIgnore},
+				AdditionalDLQosFlowPerTNLInformation: &ngapie.QosFlowPerTNLInformationList{
+					List: []ngapie.QosFlowPerTNLInformationItem{
+						{QosFlowPerTNLInformation: modIndQosFlowPerTNL("10.100.0.10", 0x78, 2)},
+					},
+				},
+			}},
+		},
+	}
+	for _, qfi := range []int64{1, 2, 3} {
+		request.QosFlowAcceptedList.List = append(request.QosFlowAcceptedList.List, ngapie.QosFlowAcceptedItem{
+			QosFlowIdentifier: &ngapie.QosFlowIdentifier{Value: qfi},
+		})
+	}
+	buf, err := ngapie.MarshalBinary(request)
+	require.NoError(t, err)
+	rec = e.sendN2SMInfo(t, models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ, buf)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, upf.requests, 2)
+
+	byUPF := make(map[string][]uint32)
+	for _, request := range upf.requests {
+		for _, far := range request.updateFAR {
+			id, idErr := far.FARID()
+			require.NoError(t, idErr)
+			ohc := outerHeaderCreation(t, far)
+			require.NotNil(t, ohc)
+			if request.upf == fteidTestUPF {
+				require.Equal(t, "10.100.0.6", ohc.IPv4Address.String())
+				require.Equal(t, uint32(0x43), ohc.TEID)
+			} else {
+				require.Equal(t, "10.100.0.10", ohc.IPv4Address.String())
+				require.Equal(t, uint32(0x78), ohc.TEID)
+			}
+			byUPF[request.upf] = append(byUPF[request.upf], id)
+		}
+	}
+	qfi1 := e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
+	qfi3 := e.sm.PCCRules["FteidPccRule-3"].Datapath.FirstDPNode
+	qfi2 := e.sm.DCPCCRules["FteidPccRule-2"].Datapath.FirstDPNode
+	require.ElementsMatch(t, []uint32{qfi1.DownLinkTunnel.PDR.FAR.FARID, qfi3.DownLinkTunnel.PDR.FAR.FARID},
+		byUPF[fteidTestUPF])
+	require.Equal(t, []uint32{qfi2.DownLinkTunnel.PDR.FAR.FARID}, byUPF[fteidTestPSA])
+}
+
+func TestReleaseSplitRejectsReturnWithoutMovedQFI(t *testing.T) {
+	e, upf := newFTEIDTestEnvWithAccessPaths(t, nil, false, true)
+	addMainQFI3(t, e)
+	require.True(t, e.activate(t))
+	e.sm.SetState(smf_context.Active)
+	ind := modIndSplitTransfer()
+	withAssociatedQFIs(ind.DLQosFlowPerTNLInformation, 1, 3)
+	rec := e.sendModifyIndication(t, ind)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	splitTunnel := e.sm.DCTunnel
+	upf.requests = nil
+
+	rec = e.sendModifyIndication(t, &ngapie.PDUSessionResourceModifyIndicationTransfer{
+		DLQosFlowPerTNLInformation: withAssociatedQFIs(modIndQosFlowPerTNL("10.100.0.5", 0x42, 1), 1, 3),
+	})
+	e.requireModifyIndicationUnsuccessful(t, rec)
+	require.True(t, e.sm.NrdcIndicator)
+	require.Same(t, splitTunnel, e.sm.DCTunnel)
+	require.Empty(t, upf.requests)
+}
+
+func TestSplitRejectsUnknownQFI(t *testing.T) {
+	e, upf := newFTEIDTestEnvWithAccessPaths(t, nil, false, true)
+	require.True(t, e.activate(t))
+	e.sm.SetState(smf_context.Active)
+	upf.requests = nil
+
+	ind := modIndSplitTransfer()
+	withAssociatedQFIs(ind.AdditionalDLQosFlowPerTNLInformation.List[0].QosFlowPerTNLInformation, 2, 63)
+	e.requireModifyIndicationUnsuccessful(t, e.sendModifyIndication(t, ind))
+	require.False(t, e.sm.NrdcIndicator)
+	require.Empty(t, e.sm.DCTunnel.DataPathPool)
+	require.Empty(t, upf.requests)
+}
+
+func TestSplitRejectsTwoAccessUPFsOnSecondaryBearer(t *testing.T) {
+	e, upf := newFTEIDTestEnvWithAccessPaths(t, nil, false, true)
+	addMainQFI3(t, e)
+	require.True(t, e.activate(t))
+	e.sm.SetState(smf_context.Active)
+	upf.requests = nil
+
+	ind := modIndSplitTransfer()
+	withAssociatedQFIs(ind.AdditionalDLQosFlowPerTNLInformation.List[0].QosFlowPerTNLInformation, 2, 3)
+	e.requireModifyIndicationUnsuccessful(t, e.sendModifyIndication(t, ind))
+	require.False(t, e.sm.NrdcIndicator)
+	require.Empty(t, e.sm.DCTunnel.DataPathPool)
+	require.Empty(t, upf.requests)
 }
 
 func TestReleaseSplitWithDifferentAccessUPFsOnOneBearer(t *testing.T) {
@@ -997,9 +1161,12 @@ func TestReleaseSplitWithDifferentAccessUPFsOnOneBearer(t *testing.T) {
 	e.sm.NrdcIndicator = true
 	defaultNode := e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
 	e.sm.Tunnel.AddDataPath(modIndTestDataPath(defaultNode.UPF, 20, 101, 3, smf_context.RULE_REMOVE))
+	edgeNode := e.sm.PCCRules["FteidPccRule-2"].Datapath.FirstDPNode
+	e.sm.DCTunnel.AddDataPath(modIndTestDataPath(edgeNode.UPF, 30, 100, 2, smf_context.RULE_CREATE))
+	e.sm.DCTunnel.AddDataPath(modIndTestDataPath(defaultNode.UPF, 31, 101, 3, smf_context.RULE_CREATE))
 	upf.requests = nil
 	rec := e.sendModifyIndication(t, &ngapie.PDUSessionResourceModifyIndicationTransfer{
-		DLQosFlowPerTNLInformation: modIndQosFlowPerTNL("10.100.0.5", 0x42, 2),
+		DLQosFlowPerTNLInformation: withAssociatedQFIs(modIndQosFlowPerTNL("10.100.0.5", 0x42, 2), 1, 2, 3),
 	})
 	e.requireModifyIndicationUnsuccessful(t, rec)
 	require.True(t, e.sm.NrdcIndicator)

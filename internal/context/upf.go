@@ -627,6 +627,39 @@ func (t *UPTunnel) RemoveDataPath(pathID int64) {
 	t.PathIDGenerator.FreeID(pathID)
 }
 
+// SplitQFI is the non-default QFI of an active PCC data path.
+func (p *DataPath) SplitQFI() (uint8, bool) {
+	if !p.Activated || p.FirstDPNode == nil {
+		return 0, false
+	}
+	pdr := p.FirstDPNode.DownLinkTunnel.PDR
+	if pdr == nil || pdr.Precedence == 255 {
+		return 0, false
+	}
+	for _, qer := range pdr.QER {
+		if qer != nil && qer.QFI != nil {
+			return qer.QFI.QFI, true
+		}
+	}
+	return 0, false
+}
+
+func (p *DataPath) CarriesSplitQFI(qfis map[uint8]bool) bool {
+	qfi, ok := p.SplitQFI()
+	return ok && qfis[qfi]
+}
+
+// SplitQFIs returns the flows currently assigned to the secondary bearer.
+func (t *UPTunnel) SplitQFIs() map[uint8]bool {
+	qfis := make(map[uint8]bool)
+	for _, path := range t.DataPathPool {
+		if qfi, ok := path.SplitQFI(); ok {
+			qfis[qfi] = true
+		}
+	}
+	return qfis
+}
+
 // ANNode is the AN UPF's node of the tunnel: that of its default path, or else
 // of another activated path, as for the split tunnel of a session that has no
 // PCC rule of precedence 255. Every path of a tunnel starts at its AN UPF.

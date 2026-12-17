@@ -30,7 +30,9 @@ func TestBuildPDUSessionResourceModifyConfirmTransferNothingToConfirm(t *testing
 			var buf []byte
 			var err error
 			require.NotPanics(t, func() {
-				buf, err = BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), tunnel, 0x00000103)
+				buf, err = BuildPDUSessionResourceModifyConfirmTransfer(
+					newGSMTestContext(), tunnel, 0x00000103, map[uint8]bool{2: true},
+				)
 			})
 			require.Error(t, err, "built transfer %x", buf)
 			require.Nil(t, buf)
@@ -48,7 +50,9 @@ func TestBuildPDUSessionResourceModifyConfirmTransferWithoutDefaultPath(t *testi
 		QER:        []*QER{{QFI: &pfcptype.QFI{QFI: 2}}},
 	}
 
-	buf, err := BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), tunnel, 0x00000103)
+	buf, err := BuildPDUSessionResourceModifyConfirmTransfer(
+		newGSMTestContext(), tunnel, 0x00000103, map[uint8]bool{2: true},
+	)
 	require.NoError(t, err)
 	var confirm ngapie.PDUSessionResourceModifyConfirmTransfer
 	require.NoError(t, ngapie.UnmarshalBinary(buf, &confirm))

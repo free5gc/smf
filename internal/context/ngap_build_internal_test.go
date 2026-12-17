@@ -131,10 +131,14 @@ func TestGoldenBuildPDUSessionResourceModifyConfirmTransfer(t *testing.T) {
 
 	golden := []byte{0x00, 0x00, 0x40, 0x3e, 0xc0, 0xa8, 0xb3, 0x01, 0x00, 0x00, 0x01, 0x03}
 
-	got, err := BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), newConfirmTunnel(), 0x00000103)
+	got, err := BuildPDUSessionResourceModifyConfirmTransfer(
+		newGSMTestContext(), newConfirmTunnel(), 0x00000103, map[uint8]bool{2: true},
+	)
 	require.NoError(t, err)
 
-	got2, err := BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), newConfirmTunnel(), 0x00000103)
+	got2, err := BuildPDUSessionResourceModifyConfirmTransfer(
+		newGSMTestContext(), newConfirmTunnel(), 0x00000103, map[uint8]bool{2: true},
+	)
 	require.NoError(t, err)
 	require.Equal(t, got, got2)
 
