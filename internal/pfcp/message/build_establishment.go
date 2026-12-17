@@ -582,7 +582,9 @@ func newVolumeThresholdIE(urr *context.URR) *ie.IE {
 }
 
 func newVolumeQuotaIE(urr *context.URR) *ie.IE {
-	if urr.VolumeQuota == 0 && !urr.ReportingTrigger.HasVOLQU() {
+	// TS 29.244 V17.10.0 clause 5.2.2.2.1: a zero quota can gate
+	// forwarding even when exhaustion reporting is disabled.
+	if urr.VolumeQuota == 0 && !urr.VolumeQuotaPresent && !urr.ReportingTrigger.HasVOLQU() {
 		return nil
 	}
 	return ie.NewVolumeQuota(0x01, urr.VolumeQuota, 0, 0)

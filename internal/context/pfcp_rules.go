@@ -55,6 +55,7 @@ type URR struct {
 	VolumeThreshold        uint64 // Consumed volume that triggers a report.
 	VolumeThresholdIsTotal bool   // Otherwise the threshold applies separately to UL and DL.
 	VolumeQuota            uint64 // Granted total volume across UL and DL.
+	VolumeQuotaPresent     bool   // A charging grant is enforced even if VOLQU reporting is disabled.
 }
 
 type UrrEntry struct {
