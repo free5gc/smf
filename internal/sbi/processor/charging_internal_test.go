@@ -125,11 +125,15 @@ func TestChargingRenewalAppliesTriggerSettingsFromCHF(t *testing.T) {
 		wantVolume         bool
 	}{
 		{name: "omitted", wantValidity: 120 * time.Second, wantVolume: true},
-		{name: "omitted after grant without validity time", initialWithoutTime: true,
-			wantValidity: 120 * time.Second, wantVolume: true},
+		{
+			name: "omitted after grant without validity time", initialWithoutTime: true,
+			wantValidity: 120 * time.Second, wantVolume: true,
+		},
 		{name: "empty", triggersJSON: `,"triggers":[]`},
-		{name: "replacement", triggersJSON: `,"triggers":[{"triggerType":"VALIDITY_TIME"}]`,
-			wantValidity: 120 * time.Second},
+		{
+			name: "replacement", triggersJSON: `,"triggers":[{"triggerType":"VALIDITY_TIME"}]`,
+			wantValidity: 120 * time.Second,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, sm, upfs := quotaChargingSession(t, 1)
@@ -214,8 +218,10 @@ func TestChargingRenewalKeepsTimersUntilCHFReplacesTriggers(t *testing.T) {
 	p, sm, upfs := quotaChargingSession(t, 1)
 	info := quotaInfo(upfs[0].UUID())
 	info.Triggers = []models.Chf_ConvCharging_Trigger{
-		{TriggerType: models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
-			TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT, VolumeLimit: 3600},
+		{
+			TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
+			TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT, VolumeLimit: 3600,
+		},
 		{TriggerType: models.Chf_ConvCharging_TriggerType_MAX_NUMBER_OF_CHANGES_IN_CHARGING_CONDITIONS, EventLimit: 3600},
 	}
 	charging := sm.ChargingInfo[1]
