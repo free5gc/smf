@@ -327,10 +327,23 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
-	// If PCF prepares default Pcc Rule, SMF do not need to create defaultDataPath.
+	// Initial PCC installation is atomic. On failure no rule is active, so
+	// reject establishment instead of creating a default path (TS 23.503 6.2.2.1).
 	if err = smContext.ApplyPccRules(smPolicyDecision); err != nil {
-		smContext.Log.Errorf("apply sm policy decision error: %+v", err)
-		p.reportApplyPccRulesFailure(smContext, err)
+		smContext.Log.Errorf("Apply initial PCC rules: %v", err)
+		smContext.SetState(smf_context.InActive)
+		// Report synchronously before cleanup deletes the SM Policy Association
+		// (TS 29.512 4.2.4.15). The session is already being rejected.
+		var ruleErr *smf_context.PccRuleError
+		if errors.As(err, &ruleErr) {
+			if _, reportErr := p.Consumer().SendSMPolicyAssociationUpdateByRuleReports(
+				&smContext.SelectedPCFProfile, smContext.SMPolicyID, ruleErr.RuleReports); reportErr != nil {
+				smContext.Log.Errorf("Report initial PCC rule failures: %v", reportErr)
+			}
+		}
+		p.makeEstRejectResAndReleaseSMContext(c, smContext,
+			nasie.Cause5GSM_NwFailure, &smf_errors.NetworkFailure)
+		return
 	}
 
 	// SelectDefaultDataPath() will create a default data path if default data path is not found.
@@ -1689,8 +1702,7 @@ func (p *Processor) makeEstRejectRes(
 
 	postSmContextsError := models.PostSmContextsResponse403{
 		JsonData: &models.Smf_PDUSess_SmContextCreateError{
-			Error:   sbiError,
-			N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
+			Error: sbiError,
 		},
 	}
 	reject := &message.PDUSessEstRej{
@@ -1701,7 +1713,9 @@ func (p *Processor) makeEstRejectRes(
 	if buf, err := reject.MarshalBinary(); err != nil {
 		logger.PduSessLog.Errorf("Build GSM PDUSessionEstablishmentReject failed: %+v", err)
 	} else {
-		postSmContextsError.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+		n1 := related("GSM_NAS", buf)
+		postSmContextsError.BinaryDataN1SmMessage = n1
+		postSmContextsError.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: n1.ContentID}
 	}
 	p.nasErrorResponse(c, int(sbiError.Status), postSmContextsError)
 }
