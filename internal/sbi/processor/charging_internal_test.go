@@ -615,7 +615,7 @@ func TestChargingDiscardsMismatchedUsage(t *testing.T) {
 		}
 		req := message.NewSessionReportRequest(0, 0, session.LocalSEID, i+1, 0, ies...)
 		cause, seid := p.HandleSessionReportRequest(req, &net.UDPAddr{IP: ip, Port: 8805})
-		require.Equal(t, uint8(ie.CauseRequestAccepted), cause)
+		require.Equal(t, ie.CauseRequestAccepted, cause)
 		require.Equal(t, session.RemoteSEID, seid)
 		require.Empty(t, sm.UrrReports)
 		if i < 3 {
