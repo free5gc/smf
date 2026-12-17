@@ -31,6 +31,13 @@ type PFCPState struct {
 	urrList []*smf_context.URR
 }
 
+func (state *PFCPState) addPDRs(pdrs ...*smf_context.PDR) {
+	state.pdrList = append(state.pdrList, pdrs...)
+	for _, pdr := range pdrs {
+		state.farList = append(state.farList, pdr.FAR)
+	}
+}
+
 // Session clients return ordinary errors for known failures before sending.
 // Errors after a request may have reached the UPF wrap ErrPFCPOutcomeUnknown
 // from the context package, so callers do not retry them as unsent operations.
@@ -915,9 +922,9 @@ func n1n2TransferProblemCause(err error) string {
 	return transferErr.ProblemDetails.Cause
 }
 
-// updateAnUpfPfcpSession sends the rules to the AN UPF, and those of
-// otherUPFs, the UPFs after it on the path of a split tunnel, to each of
-// them, in rounds (sendInRounds).
+// updateAnUpfPfcpSession sends ungrouped rules to the default AN UPF and
+// path rules to their owning UPFs. TS 29.244 V17.10.0, 5.6.3 and 6.3.3:
+// a PFCP Session Modification applies to the rules of the addressed session.
 func (p *Processor) updateAnUpfPfcpSession(
 	smContext *smf_context.SMContext,
 	pdrList []*smf_context.PDR,
@@ -925,18 +932,21 @@ func (p *Processor) updateAnUpfPfcpSession(
 	barList []*smf_context.BAR,
 	qerList []*smf_context.QER,
 	urrList []*smf_context.URR,
-	otherUPFs map[string]*PFCPState,
+	pathRules map[string]*PFCPState,
 ) smf_context.PFCPSessionResponseStatus {
 	defaultPath := smContext.Tunnel.DataPathPool.GetDefaultPath()
 	anUPF := defaultPath.FirstDPNode
-	anState := &PFCPState{
-		upf: anUPF.UPF, pdrList: pdrList, farList: farList,
-		barList: barList, qerList: qerList, urrList: urrList,
+	if len(pathRules) == 0 || len(pdrList)+len(farList)+len(barList)+len(qerList)+len(urrList) != 0 {
+		anState := pfcpStateForNode(pathRules, anUPF)
+		anState.pdrList = append(anState.pdrList, pdrList...)
+		anState.farList = append(anState.farList, farList...)
+		anState.barList = append(anState.barList, barList...)
+		anState.qerList = append(anState.qerList, qerList...)
+		anState.urrList = append(anState.urrList, urrList...)
 	}
-	if len(otherUPFs) != 0 {
-		states := maps.Clone(otherUPFs)
-		states[anUPF.GetNodeIP()] = anState
-		if !p.sendInRounds(smContext, states, func(_ string, state *PFCPState, resChan chan SendPfcpResult) {
+	anState := pathRules[anUPF.GetNodeIP()]
+	if len(pathRules) != 1 || anState == nil {
+		if !p.sendInRounds(smContext, pathRules, func(_ string, state *PFCPState, resChan chan SendPfcpResult) {
 			go p.modifyExistingPfcpSession(smContext, state, resChan, "")
 		}).success {
 			return smf_context.SessionUpdateFailed
@@ -977,12 +987,10 @@ func (p *Processor) addULCLAfterModification(smContext *smf_context.SMContext) s
 	return smf_context.SessionUpdateSuccess
 }
 
-// splitPathRules are the rules of a split of the session, or of its end, at
-// the UPFs after the AN UPF: on a path with an I-UPF, the split tunnel goes on
-// to the anchor, and each of these UPFs carries the moved QoS flows on the
-// split tunnel's rules instead of the session tunnel's, as the AN UPF does.
-func splitPathRules(tunnel, dcTunnel *smf_context.UPTunnel, split bool) map[string]*PFCPState {
-	rules := make(map[string]*PFCPState)
+// addSplitPathRules collects the rules at the UPFs after the access nodes
+// when a split starts or ends. The caller collects the access rules in the
+// same map, since a UPF may be the first node of one path and later in another.
+func addSplitPathRules(rules map[string]*PFCPState, tunnel, dcTunnel *smf_context.UPTunnel, split bool) {
 	dcState, tunnelState := smf_context.RULE_INITIAL, smf_context.RULE_REMOVE
 	if !split {
 		dcState, tunnelState = smf_context.RULE_REMOVE, smf_context.RULE_INITIAL
@@ -997,7 +1005,59 @@ func splitPathRules(tunnel, dcTunnel *smf_context.UPTunnel, split bool) map[stri
 			addPathRules(rules, dataPath, tunnelState, false)
 		}
 	}
-	return rules
+}
+
+// addQoSMobilityRules changes the rules for the requested QFIs at each
+// involved UPF (TS 23.502 V17.15.0 §4.14.1 step 3 and TS 29.244 V17.10.0
+// §5.6.3). The original uplink rules stay installed. The transferred flows
+// use the secondary uplink and downlink until they return to the master.
+func addQoSMobilityRules(rules map[string]*PFCPState, master, secondary *smf_context.UPTunnel,
+	qfis map[uint8]bool, split bool,
+) {
+	masterState, secondaryState := smf_context.RULE_REMOVE, smf_context.RULE_INITIAL
+	if !split {
+		masterState, secondaryState = smf_context.RULE_INITIAL, smf_context.RULE_REMOVE
+	}
+	for _, path := range master.DataPathPool {
+		if !path.CarriesSplitQFI(qfis) {
+			continue
+		}
+		node := path.FirstDPNode
+		dl := node.DownLinkTunnel.PDR
+		dl.State, dl.FAR.State = masterState, masterState
+		state := pfcpStateForNode(rules, node)
+		state.addPDRs(dl)
+		if split {
+			state.urrList = append(state.urrList, dl.URR...)
+		}
+		addPathRules(rules, path, masterState, false)
+	}
+	for _, path := range secondary.DataPathPool {
+		if !path.CarriesSplitQFI(qfis) {
+			continue
+		}
+		node := path.FirstDPNode
+		state := pfcpStateForNode(rules, node)
+		for _, pdr := range []*smf_context.PDR{node.DownLinkTunnel.PDR, node.UpLinkTunnel.PDR} {
+			pdr.State, pdr.FAR.State = secondaryState, secondaryState
+			if split {
+				pdr.FAR.ApplyAction = pfcptype.ApplyAction{Forw: true}
+				state.urrList = append(state.urrList, pdr.URR...)
+			}
+			state.addPDRs(pdr)
+		}
+		addPathRules(rules, path, secondaryState, true)
+	}
+}
+
+func pfcpStateForNode(rules map[string]*PFCPState, node *smf_context.DataPathNode) *PFCPState {
+	ip := node.GetNodeIP()
+	state := rules[ip]
+	if state == nil {
+		state = &PFCPState{upf: node.UPF}
+		rules[ip] = state
+	}
+	return state
 }
 
 // addPathRules adds to rules, by UPF, the rules of the UPFs of dataPath after
@@ -1007,20 +1067,15 @@ func addPathRules(
 	rules map[string]*PFCPState, dataPath *smf_context.DataPath, state smf_context.RuleState, uplink bool,
 ) {
 	for node := dataPath.FirstDPNode.Next(); node != nil; node = node.Next() {
-		target := rules[node.GetNodeIP()]
-		if target == nil {
-			target = &PFCPState{upf: node.UPF}
-			rules[node.GetNodeIP()] = target
-		}
+		target := pfcpStateForNode(rules, node)
 		pdrs := []*smf_context.PDR{node.DownLinkTunnel.PDR}
 		if uplink {
 			pdrs = append(pdrs, node.UpLinkTunnel.PDR)
 		}
+		target.addPDRs(pdrs...)
 		for _, pdr := range pdrs {
 			pdr.State = state
 			pdr.FAR.State = state
-			target.pdrList = append(target.pdrList, pdr)
-			target.farList = append(target.farList, pdr.FAR)
 			target.qerList = append(target.qerList, pdr.QER...)
 			target.urrList = append(target.urrList, pdr.URR...)
 		}
