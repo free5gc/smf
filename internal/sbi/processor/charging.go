@@ -308,6 +308,7 @@ func buildMultiUnitUsage(
 				logger.ChargingLog.Warnf("Usage report UPF mismatch for URR[%d] RG[%d]: "+
 					"report.UpfId=%s chargingInfo.UpfId=%s reportType=%s",
 					ur.UrrId, chgInfo.RatingGroup, ur.UpfId, chgInfo.UpfId, ur.ReportTpye)
+				continue
 			}
 
 			if chgInfo.ChargingLevel == smf_context.FlowCharging &&
