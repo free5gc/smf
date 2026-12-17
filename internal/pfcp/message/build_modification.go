@@ -149,7 +149,7 @@ func PrepareSessionModificationRequest(
 		if ruleIE != nil {
 			ies = append(ies, ruleIE)
 		}
-		changes.add(&far.State, context.RULE_CREATE)
+		changes.addFAR(far)
 	}
 
 	createBARs := 0

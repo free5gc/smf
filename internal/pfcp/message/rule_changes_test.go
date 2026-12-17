@@ -64,3 +64,30 @@ func TestFailedPreparationKeepsEarlierRulesPending(t *testing.T) {
 	require.Equal(t, context.RULE_INITIAL, pdr.State)
 	require.Equal(t, context.RULE_INITIAL, far.State)
 }
+
+func TestFARInstallationTracksAcceptedCreateAndRemove(t *testing.T) {
+	initDirectBuilderTestContext(t)
+	sm := context.NewSMContext("imsi-208930000000133", 10)
+	t.Cleanup(func() { context.RemoveSMContext(sm.Ref) })
+	sm.PFCPContext["192.0.2.128"] = &context.PFCPSessionContext{LocalSEID: 101, RemoteSEID: 202}
+	far := &context.FAR{FARID: 1, State: context.RULE_INITIAL}
+	prepare := func() *pfcpmessage.RuleChanges {
+		t.Helper()
+		_, changes, err := pfcpmessage.PrepareSessionModificationRequest(
+			"192.0.2.128", "upf", sm, nil, []*context.FAR{far}, nil, nil, nil)
+		require.NoError(t, err)
+		return changes
+	}
+
+	for _, operation := range []context.RuleState{context.RULE_INITIAL, context.RULE_REMOVE, context.RULE_INITIAL} {
+		far.State = operation
+		wasInstalled := far.Installed
+		prepare() // Discarded changes simulate rejection.
+		require.Equal(t, wasInstalled, far.Installed)
+		require.Equal(t, operation, far.State)
+
+		prepare().Commit()
+		require.Equal(t, operation == context.RULE_INITIAL, far.Installed)
+		require.Equal(t, context.RULE_CREATE, far.State)
+	}
+}

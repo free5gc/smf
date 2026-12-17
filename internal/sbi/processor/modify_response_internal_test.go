@@ -41,12 +41,20 @@ func (e *modIndTestEnv) sendModifyResponseBytes(t *testing.T, buf []byte) *httpt
 	return rec
 }
 
-func TestModifyResponseUpdatesDownlink(t *testing.T) {
+// Seed the UPF state for the lightweight fixture, which bypasses establishment.
+func newModifyResponseTestEnv(t *testing.T) *modIndTestEnv {
 	e := newModIndTestEnv(t)
+	e.sm.Tunnel.DataPathPool[1].FirstDPNode.DownLinkTunnel.PDR.FAR.Installed = true
+	return e
+}
+
+func TestModifyResponseUpdatesDownlink(t *testing.T) {
+	e := newModifyResponseTestEnv(t)
 	tunnel := e.sm.Tunnel
 	tunnel.DataPathPool[2] = modIndTestDataPath(e.upf, 3, 200, 2, smf_context.RULE_CREATE)
 	tunnel.DataPathPool[3] = modIndTestDataPath(e.upf, 5, 100, 3, smf_context.RULE_CREATE)
 	tunnel.DataPathPool[3].Activated = false
+	tunnel.DataPathPool[2].FirstDPNode.DownLinkTunnel.PDR.FAR.Installed = true
 	for _, endpoint := range []struct {
 		ip   string
 		teid byte
@@ -100,7 +108,7 @@ func TestModifyResponseUpdatesDownlink(t *testing.T) {
 }
 
 func TestModifyResponseRejectedByUPF(t *testing.T) {
-	e := newModIndTestEnv(t)
+	e := newModifyResponseTestEnv(t)
 	e.sm.Tunnel.UpdateANInformation(net.ParseIP("10.100.0.5").To4(), 0x42)
 	e.sm.Tunnel.DataPathPool[1].FirstDPNode.DownLinkTunnel.PDR.FAR.State = smf_context.RULE_CREATE
 	client := e.refuseN4()
@@ -122,7 +130,7 @@ func TestModifyResponseRejectedByUPF(t *testing.T) {
 }
 
 func TestModifyResponseTimeout(t *testing.T) {
-	e := newModIndTestEnv(t)
+	e := newModifyResponseTestEnv(t)
 	client := e.refuseN4()
 	client.err = context.DeadlineExceeded
 	old := e.sm.Tunnel.ANInformation
@@ -134,7 +142,7 @@ func TestModifyResponseTimeout(t *testing.T) {
 }
 
 func TestModifyResponseAddressFamilies(t *testing.T) {
-	e := newModIndTestEnv(t)
+	e := newModifyResponseTestEnv(t)
 	info := modIndGTPTunnel("10.100.0.6", 0x43)
 	addr := &info.Choice.(*ngapie.GTPTunnel).TransportLayerAddress.Value
 	v6 := net.ParseIP("2001:db8::6")
@@ -151,11 +159,68 @@ func TestModifyResponseAddressFamilies(t *testing.T) {
 }
 
 func TestModifyResponseDecodeFailure(t *testing.T) {
-	e := newModIndTestEnv(t)
+	e := newModifyResponseTestEnv(t)
 	old := e.sm.Tunnel.ANInformation
 	rec := e.sendModifyResponseBytes(t, nil)
 	require.Equal(t, http.StatusForbidden, rec.Code)
 	require.Contains(t, rec.Body.String(), "N2_SM_ERROR")
 	require.Equal(t, old, e.sm.Tunnel.ANInformation)
 	require.Empty(t, e.pfcp.requests)
+}
+
+func TestModifyResponseAfterSplitUpdatesInstalledDownlinkFARs(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	primary := e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode.DownLinkTunnel.PDR.FAR
+	require.Equal(t, http.StatusOK, e.sendModifyIndication(t, modIndSplitTransfer()).Code)
+	require.True(t, e.sm.NrdcIndicator)
+	require.Len(t, e.pfcp.requests, 1)
+	split := <-e.pfcp.requests
+	require.Len(t, split.RemoveFAR, 1)
+	removed, err := split.RemoveFAR[0].FARID()
+	require.NoError(t, err)
+	require.NotEqual(t, primary.FARID, removed)
+
+	// Install a new QoS classifier on the primary tunnel while the split is active.
+	const ruleID = "SplitPccRule-3"
+	require.NoError(t, e.sm.ApplyPccRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
+			ruleID: fteidTestPccRule(ruleID, 90, "192.0.2.202"),
+		},
+	}))
+	require.True(t, e.p.ActivateUPFSession(e.sm, nil))
+	require.Len(t, e.pfcp.requests, 1)
+	added := <-e.pfcp.requests
+	require.Empty(t, added.RemoveFAR)
+
+	expected := []uint32{primary.FARID}
+	for _, path := range e.sm.Tunnel.DataPathPool {
+		far := path.FirstDPNode.DownLinkTunnel.PDR.FAR
+		for _, created := range added.CreateFAR {
+			id, decodeErr := created.FARID()
+			require.NoError(t, decodeErr)
+			if id == far.FARID {
+				expected = append(expected, id)
+			}
+		}
+	}
+	require.Len(t, expected, 2, "new primary downlink FAR installed")
+
+	require.Equal(t, http.StatusOK, e.sendModifyResponse(t, modIndGTPTunnel("10.100.0.5", 0x43)).Code)
+	require.Len(t, e.pfcp.requests, 1)
+	req := <-e.pfcp.requests
+	require.Equal(t, split.SEID(), req.SEID())
+	require.Equal(t, added.SEID(), req.SEID())
+	var actual []uint32
+	for _, update := range req.UpdateFAR {
+		id, decodeErr := update.FARID()
+		require.NoError(t, decodeErr)
+		actual = append(actual, id)
+		header := outerHeaderCreation(t, update)
+		require.NotNil(t, header)
+		require.Equal(t, uint32(0x43), header.TEID)
+	}
+	require.NotContains(t, actual, removed, "FAR removed in the split must not be updated")
+	require.ElementsMatch(t, expected, actual)
+	require.Equal(t, smf_context.Active, e.sm.State())
+	require.Equal(t, uint32(0x77), e.sm.DCTunnel.ANInformation.TEID)
 }

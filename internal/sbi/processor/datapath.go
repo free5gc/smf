@@ -939,6 +939,11 @@ func (p *Processor) updateDownlinkTunnel(sm *smf_context.SMContext, ip net.IP, t
 		}
 		node := path.FirstDPNode
 		far := node.DownLinkTunnel.PDR.FAR
+		// TS 29.244 V17.10.0, 6.3.3.3: the UPF rejects updates for unknown
+		// rules. A split may remove this FAR while the primary path stays active.
+		if !far.Installed {
+			continue
+		}
 		if state.upf != nil && state.upf != node.UPF {
 			return errors.New("multiple AN UPFs for downlink tunnel")
 		}
