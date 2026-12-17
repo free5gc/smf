@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -148,11 +149,26 @@ func newFTEIDTestEnvWithAccessPaths(
 	t *testing.T, features []byte, chain, separateAccess bool,
 ) (*modIndTestEnv, *choosingUPF) {
 	t.Helper()
+	return newFTEIDTestEnvWithN3(t, features, chain, separateAccess, nil)
+}
+
+func newFTEIDTestEnvWithN3(
+	t *testing.T, features []byte, chain, separateAccess bool, n3Addresses map[string]string,
+) (*modIndTestEnv, *choosingUPF) {
+	t.Helper()
 	upNode := func(addr string, kinds ...models.Nrf_NFMgmt_UPInterfaceType) *factory.UPNode {
 		node := &factory.UPNode{Type: "UPF", NodeID: addr, Addr: addr}
 		for _, kind := range kinds {
+			endpoint := addr
+			if kind == models.Nrf_NFMgmt_UPInterfaceType_N3 && n3Addresses[addr] != "" {
+				endpoint = n3Addresses[addr]
+				// Put a different DNN first to catch accidental first-interface selection.
+				node.InterfaceUpfInfoList = append(node.InterfaceUpfInfoList, &factory.InterfaceUpfInfoItem{
+					InterfaceType: kind, Endpoints: []string{"203.0.113.99"}, NetworkInstances: []string{"other"},
+				})
+			}
 			node.InterfaceUpfInfoList = append(node.InterfaceUpfInfoList, &factory.InterfaceUpfInfoItem{
-				InterfaceType: kind, Endpoints: []string{addr}, NetworkInstances: []string{modIndTestDNN},
+				InterfaceType: kind, Endpoints: []string{endpoint}, NetworkInstances: []string{modIndTestDNN},
 			})
 		}
 		return node
@@ -929,13 +945,16 @@ func withAssociatedQFIs(info *ngapie.QosFlowPerTNLInformation, qfis ...int64) *n
 func TestSplitRulesReachTheirAccessUPF(t *testing.T) {
 	for _, features := range [][]byte{nil, {0x10, 0}} {
 		t.Run(fmt.Sprintf("features %x", features), func(t *testing.T) {
-			testSplitAccessUPF(t, features)
+			testSplitAccessUPF(t, features, nil)
 		})
 	}
+	t.Run("different_n3_n4", func(t *testing.T) {
+		testSplitAccessUPF(t, nil, map[string]string{fteidTestUPF: "203.0.113.8", fteidTestPSA: "203.0.113.9"})
+	})
 }
 
-func testSplitAccessUPF(t *testing.T, features []byte) {
-	e, upf := newFTEIDTestEnvWithAccessPaths(t, features, false, true)
+func testSplitAccessUPF(t *testing.T, features []byte, n3Addresses map[string]string) {
+	e, upf := newFTEIDTestEnvWithN3(t, features, false, true, n3Addresses)
 	addMainQFI3(t, e)
 	require.True(t, e.activate(t))
 	e.sm.SetState(smf_context.Active)
@@ -962,7 +981,7 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 	}
 	remoteSEID := e.sm.PFCPContext[fteidTestPSA].RemoteSEID
 
-	checkEndpoint := func(rec *httptest.ResponseRecorder, target string, split bool) {
+	checkEndpoint := func(rec *httptest.ResponseRecorder, target string, split bool, installed *ie.FTEIDFields) {
 		t.Helper()
 		var rsp models.UpdateSmContextResponse200
 		require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
@@ -974,6 +993,11 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 		teid := e.sm.LocalULTeid
 		chooseID := smf_context.UplinkChooseID
 		if split {
+			if n3Addresses != nil {
+				assert.Equal(t, n3Addresses[fteidTestUPF],
+					net.IP(info.Choice.(*ngapie.GTPTunnel).TransportLayerAddress.Value.Bytes).String())
+				require.Equal(t, teid, modIndTEID(t, info))
+			}
 			require.NotNil(t, confirm.AdditionalNGUUPTNLInformation)
 			require.Len(t, confirm.AdditionalNGUUPTNLInformation.List, 1)
 			info = confirm.AdditionalNGUUPTNLInformation.List[0].ULNGUUPTNLInformation
@@ -988,12 +1012,41 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 		tunnel := info.Choice.(*ngapie.GTPTunnel)
 		addr := net.IP(tunnel.TransportLayerAddress.Value.Bytes).String()
 		t.Logf("split=%v PFCP=%s NGAP=%s TEID=%x", split, target, addr, modIndTEID(t, info))
-		if addr != target {
-			t.Errorf("NGAP endpoint %s differs from PFCP destination %s", addr, target)
+		if installed != nil {
+			assert.Equal(t, n3Addresses[target], addr)
+			assert.Equal(t, installed.IPv4Address.String(), addr, "NGAP address must match the PFCP Local F-TEID")
+			assert.Equal(t, installed.TEID, modIndTEID(t, info))
+		} else {
+			assert.Equal(t, target, addr)
 		}
 		require.Equal(t, teid, modIndTEID(t, info))
 	}
 
+	readInstalled := func(requests []upfRequest, id uint16) *ie.FTEIDFields {
+		t.Helper()
+		if n3Addresses == nil {
+			return nil
+		}
+		for _, request := range requests {
+			if request.upf != fteidTestPSA {
+				continue
+			}
+			for _, pdr := range request.createPDR {
+				gotID, err := pdr.PDRID()
+				require.NoError(t, err)
+				if gotID == id {
+					fteid, fteidErr := localFTEID(pdr)
+					require.NoError(t, fteidErr)
+					require.False(t, fteid.HasCh(), "SMF allocates the F-TEID")
+					require.Equal(t, n3Addresses[request.upf], fteid.IPv4Address.String())
+					return fteid
+				}
+			}
+		}
+		t.Fatalf("uplink PDR %d was not sent to %s", id, fteidTestPSA)
+		return nil
+	}
+	originalUL := readInstalled(upf.requests, mainPath.UpLinkTunnel.PDR.PDRID)
 	upf.requests = nil
 	ind := modIndSplitTransfer()
 	withAssociatedQFIs(ind.DLQosFlowPerTNLInformation, 1, 3)
@@ -1003,12 +1056,12 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 	splitRequest := upf.requests[0]
 	require.Equal(t, fteidTestPSA, splitRequest.upf)
 	require.Equal(t, remoteSEID, splitRequest.remoteSEID)
-	checkEndpoint(rec, splitRequest.upf, true)
 	assertMainRules()
 	require.Len(t, e.sm.DCTunnel.DataPathPool, 1)
 	splitPath := e.sm.DCPCCRules[flowRuleID].Datapath.FirstDPNode
 	require.Equal(t, fteidTestPSA, splitPath.GetNodeIP(), "the moved flow remains on its original UPF")
 	splitPDRs := []uint16{splitPath.UpLinkTunnel.PDR.PDRID, splitPath.DownLinkTunnel.PDR.PDRID}
+	checkEndpoint(rec, splitRequest.upf, true, readInstalled(upf.requests, splitPDRs[0]))
 	assertPDRIDs := func(expected []uint16, rules []*ie.IE) {
 		t.Helper()
 		ids := make([]uint16, 0, len(rules))
@@ -1031,7 +1084,7 @@ func testSplitAccessUPF(t *testing.T, features []byte) {
 	releaseRequest := upf.requests[0]
 	require.Equal(t, fteidTestPSA, releaseRequest.upf)
 	require.Equal(t, remoteSEID, releaseRequest.remoteSEID)
-	checkEndpoint(rec, releaseRequest.upf, false)
+	checkEndpoint(rec, releaseRequest.upf, false, originalUL)
 	assertPDRIDs([]uint16{mainDL}, releaseRequest.createPDR)
 	assertPDRIDs(splitPDRs, releaseRequest.removePDR)
 	assertMainRules()

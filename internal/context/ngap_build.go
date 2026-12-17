@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,22 +42,6 @@ func ueAmbrToInt64(modelAmbr string) int64 {
 		unit = 1.0
 	}
 	return int64(ambr * unit)
-}
-
-// ipv4AddressToNgap replaces the IPv4 branch of the removed
-// ngapConvert.IPAddressToNgap helper.
-func ipv4AddressToNgap(ipv4Addr string) *ngapie.TransportLayerAddress {
-	ipv4NetIP := net.ParseIP(ipv4Addr).To4()
-	if ipv4NetIP == nil {
-		logger.CtxLog.Warnf("ipv4AddressToNgap: invalid IPv4 address %q", ipv4Addr)
-		return &ngapie.TransportLayerAddress{}
-	}
-	return &ngapie.TransportLayerAddress{
-		Value: aper.BitString{
-			Bytes:     ipv4NetIP,
-			BitLength: 32,
-		},
-	}
 }
 
 // uplinkTNL is the UPF end of a tunnel of the session at upf: teid at the
@@ -437,16 +420,19 @@ func upfEndOfTunnel(
 	if anUPF.UPF.AllocatesFTEID() {
 		return chosenUPFEnd(ctx, anUPF.UPF, chooseID)
 	}
+	// TS 38.413 V17.15.0 §8.2.5.2 and §9.3.4.7: the confirmation names
+	// the UPF's NG-U endpoint. Select N3 by DNN as the uplink PDR does.
+	iface := anUPF.UPF.GetInterface(models.Nrf_NFMgmt_UPInterfaceType_N3, ctx.Dnn)
+	if iface == nil {
+		return nil, fmt.Errorf("UPF %s has no N3 interface for DNN %q", anUPF.GetNodeIP(), ctx.Dnn)
+	}
+	n3IP, err := iface.IP(ctx.SelectedPDUSessionType)
+	if err != nil {
+		return nil, err
+	}
 	teidOct := make([]byte, 4)
 	binary.BigEndian.PutUint32(teidOct, localULTeid)
-	return &ngapie.UPTransportLayerInformation{
-		Choice: &ngapie.GTPTunnel{
-			TransportLayerAddress: ipv4AddressToNgap(anUPF.UPF.NodeID.ResolveNodeIdToIp().String()),
-			GTPTEID: &ngapie.GTPTEID{
-				Value: teidOct,
-			},
-		},
-	}, nil
+	return newGTPTunnelUPTransport(n3IP, teidOct), nil
 }
 
 // TS 38.413 9.3.4.9

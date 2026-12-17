@@ -79,15 +79,20 @@ func newModIndTestEnv(t *testing.T) *modIndTestEnv {
 	}))
 	upf := smf_context.NewUPF(&pfcptype.NodeID{
 		NodeIdType: pfcptype.NodeIdTypeIpv4Address, IP: net.ParseIP("192.0.2.57").To4(),
-	}, nil)
+	}, []*factory.InterfaceUpfInfoItem{{
+		InterfaceType:    models.Nrf_NFMgmt_UPInterfaceType_N3,
+		Endpoints:        []string{"192.0.2.57"},
+		NetworkInstances: []string{modIndTestDNN},
+	}})
 	upf.EstablishAssociation(context.Background())
 	t.Cleanup(upf.CancelAssociation)
 
 	sm := smf_context.NewSMContext("imsi-208930000000257", 5)
 	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
 	sm.Smf_PDUSess_SmContextCreateData = &models.Smf_PDUSess_SmContextCreateData{
-		Supi: "imsi-208930000000257", PduSessionId: 5,
+		Supi: "imsi-208930000000257", PduSessionId: 5, Dnn: modIndTestDNN,
 	}
+	sm.SelectedPDUSessionType = 1 // IPv4
 	sm.PFCPContext["192.0.2.57"] = &smf_context.PFCPSessionContext{LocalSEID: 1, RemoteSEID: 2}
 	sm.LocalULTeid, sm.LocalULTeidForSplitPDUSession = 0x101, 0x102
 	sm.Tunnel.DataPathPool[1] = modIndTestDataPath(upf, 1, 255, 1, smf_context.RULE_CREATE)
