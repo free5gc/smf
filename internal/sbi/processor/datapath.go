@@ -915,6 +915,72 @@ func n1n2TransferProblemCause(err error) string {
 	return transferErr.ProblemDetails.Cause
 }
 
+// TS 23.502 V17.15.0, 4.3.3.2 step 8 and 4.4.1.3: use N4 modification
+// to steer downlink traffic to the new AN endpoint. The PDRs are unchanged.
+func (p *Processor) updateDownlinkTunnel(sm *smf_context.SMContext, ip net.IP, teid uint32) error {
+	tunnel := sm.Tunnel
+	if tunnel.ANInformation.IPAddress.Equal(ip) && tunnel.ANInformation.TEID == teid {
+		return nil
+	}
+	// TS 29.244 V17.10.0 Table 8.2.56-1: select GTP-U/UDP by address family.
+	header := &pfcptype.OuterHeaderCreation{
+		OuterHeaderCreationDescription: pfcptype.OuterHeaderCreationGtpUUdpIpv4,
+		Ipv4Address:                    ip.To4(), Teid: teid,
+	}
+	if header.Ipv4Address == nil {
+		header.OuterHeaderCreationDescription = pfcptype.OuterHeaderCreationGtpUUdpIpv6
+		header.Ipv6Address = ip.To16()
+	}
+	var state PFCPState
+	var targets []*smf_context.ForwardingParameters
+	for _, path := range tunnel.DataPathPool {
+		if !path.Activated {
+			continue
+		}
+		node := path.FirstDPNode
+		far := node.DownLinkTunnel.PDR.FAR
+		// TS 29.244 V17.10.0, 6.3.3.3: the UPF rejects updates for unknown
+		// rules. A split may remove this FAR while the primary path stays active.
+		if !far.Installed {
+			continue
+		}
+		if state.upf != nil && state.upf != node.UPF {
+			return errors.New("multiple AN UPFs for downlink tunnel")
+		}
+		state.upf = node.UPF
+		targets = append(targets, far.ForwardingParameters)
+		state.farList = append(state.farList, &smf_context.FAR{
+			FARID: far.FARID, State: smf_context.RULE_UPDATE,
+			ForwardingParameters: &smf_context.ForwardingParameters{OuterHeaderOnly: true, OuterHeaderCreation: header},
+		})
+	}
+	if len(targets) == 0 {
+		return errors.New("no active downlink for tunnel update")
+	}
+	// TS 29.244 V17.10.0, 6.3.3.2-3: rejection leaves the old rules installed.
+	// Send temporary FARs and commit the endpoint only on acceptance.
+	previous := sm.State()
+	sm.SetState(smf_context.PFCPModification)
+	defer sm.SetState(previous)
+	rsp, err := p.sendSessionModificationRequest(sm, &state)
+	if err != nil {
+		return err
+	}
+	cause, err := rsp.Cause.Cause()
+	if err != nil {
+		return err
+	}
+	if cause != ie.CauseRequestAccepted {
+		return fmt.Errorf("UPF rejected downlink tunnel update: cause %d", cause)
+	}
+	for _, params := range targets {
+		updated := *header
+		params.OuterHeaderCreation = &updated
+	}
+	tunnel.ANInformation.IPAddress, tunnel.ANInformation.TEID = ip, teid
+	return nil
+}
+
 // updateAnUpfPfcpSession sends the rules to the AN UPF, and those of
 // otherUPFs, the UPFs after it on the path of a split tunnel, to each of
 // them, in rounds (sendInRounds).

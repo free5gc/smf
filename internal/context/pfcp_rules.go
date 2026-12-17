@@ -260,7 +260,8 @@ type PDI struct {
 
 // Forwarding Action Rule. 7.5.2.3-1
 type FAR struct {
-	FARID uint32
+	FARID     uint32
+	Installed bool // Acknowledged by the UPF, independent of the pending rule operation.
 
 	ApplyAction          pfcptype.ApplyAction
 	ForwardingParameters *ForwardingParameters
@@ -279,6 +280,7 @@ type FAR struct {
 
 // Forwarding Parameters. 7.5.2.3-2
 type ForwardingParameters struct {
+	OuterHeaderOnly      bool // Update only the DL tunnel on an installed FAR.
 	DestinationInterface pfcptype.DestinationInterface
 	NetworkInstance      *pfcptype.NetworkInstance
 	OuterHeaderCreation  *pfcptype.OuterHeaderCreation
