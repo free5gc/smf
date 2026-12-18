@@ -141,6 +141,33 @@ func (tx *TxTransaction) send(request message.Message) error {
 	return nil
 }
 
+// TS 29.244 Rel-17 Table 7.3-1, for the request types supported by go-pfcp.
+// Version Not Supported has no corresponding request sequence (clause 7.2.2).
+var responseTypeForRequest = map[uint8]uint8{
+	message.MsgTypeHeartbeatRequest:            message.MsgTypeHeartbeatResponse,
+	message.MsgTypePFDManagementRequest:        message.MsgTypePFDManagementResponse,
+	message.MsgTypeAssociationSetupRequest:     message.MsgTypeAssociationSetupResponse,
+	message.MsgTypeAssociationUpdateRequest:    message.MsgTypeAssociationUpdateResponse,
+	message.MsgTypeAssociationReleaseRequest:   message.MsgTypeAssociationReleaseResponse,
+	message.MsgTypeNodeReportRequest:           message.MsgTypeNodeReportResponse,
+	message.MsgTypeSessionSetDeletionRequest:   message.MsgTypeSessionSetDeletionResponse,
+	message.MsgTypeSessionEstablishmentRequest: message.MsgTypeSessionEstablishmentResponse,
+	message.MsgTypeSessionModificationRequest:  message.MsgTypeSessionModificationResponse,
+	message.MsgTypeSessionDeletionRequest:      message.MsgTypeSessionDeletionResponse,
+	message.MsgTypeSessionReportRequest:        message.MsgTypeSessionReportResponse,
+}
+
+func (tx *TxTransaction) matchesResponse(responseType uint8) bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	// The transaction is registered before send sets req.
+	if tx.done || tx.req == nil {
+		return false
+	}
+	expected, ok := responseTypeForRequest[tx.req.MessageType()]
+	return ok && responseType == expected
+}
+
 func (tx *TxTransaction) complete(notification RcvPfcpMsg) {
 	var response chan RcvPfcpMsg
 	var stopContext func() bool
