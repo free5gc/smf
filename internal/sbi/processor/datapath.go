@@ -367,7 +367,7 @@ func (p *Processor) establishPfcpSession(
 	// Store the UPF SEID as soon as an accepted response identifies the remote
 	// session. If a Created PDR is malformed, later cleanup still knows which
 	// remote session must be deleted.
-	sessionContext.RemoteSEID = upfFSEID.SEID
+	sessionContext.SetRemoteFSEID(upfFSEID.SEID, upfFSEID.IPv4Address, upfFSEID.IPv6Address)
 	if err = applyCreatedPDRs(response.CreatedPDR, request.CreatePDR, sessionContext, state.pdrList); err != nil {
 		fail(uncertainPFCPResult(sessionContext, err))
 		return

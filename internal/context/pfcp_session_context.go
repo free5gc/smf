@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/smf/internal/logger"
@@ -41,6 +42,8 @@ type PFCPSessionContext struct {
 	UPF        *UPF
 	LocalSEID  uint64
 	RemoteSEID uint64
+	remoteIPv4 net.IP
+	remoteIPv6 net.IP
 	// TS 29.244 V17.10.0, 6.4: a lost response does not establish the remote
 	// outcome. Our policy is to stop new rule requests until session recovery;
 	// deletion remains available. Access is serialized with session work.
@@ -65,12 +68,30 @@ const (
 	SplitDownlinkChooseID uint8 = 4
 )
 
+// SetRemoteFSEID retains the addresses from the accepted UP F-SEID independently
+// of the received message buffer. They may differ from the Node ID (TS 29.244 5.8.1).
+func (session *PFCPSessionContext) SetRemoteFSEID(seid uint64, ipv4, ipv6 net.IP) {
+	session.RemoteSEID = seid
+	session.remoteIPv4 = slices.Clone(ipv4)
+	session.remoteIPv6 = slices.Clone(ipv6)
+}
+
+// MatchesReportSource checks the sending UPF's known addresses, not the locally
+// allocated UDP source port (TS 29.244 V17.10.0, 4.2.2 and 4.3.2).
+func (session *PFCPSessionContext) MatchesReportSource(source net.IP) bool {
+	if source.To16() == nil || source.IsUnspecified() {
+		return false
+	}
+	return source.Equal(session.remoteIPv4) || source.Equal(session.remoteIPv6) ||
+		session.UPF.MatchesPFCPSource(source)
+}
+
 // ForgetRemoteSession clears what belonged to the PFCP session at the UPF: its
 // SEID, the F-TEIDs that the UPF chose and its Traffic Endpoints. Recovery or
 // confirmed deletion also ends the old request uncertainty (TS 29.244
 // V17.10.0, 6.3.4.2-3); it does not confirm any pending rule operation.
 func (pfcpSessionContext *PFCPSessionContext) ForgetRemoteSession() {
-	pfcpSessionContext.RemoteSEID = 0
+	pfcpSessionContext.SetRemoteFSEID(0, nil, nil)
 	pfcpSessionContext.RuleStateError = nil
 	pfcpSessionContext.chosenFTEIDs = nil
 	pfcpSessionContext.trafficEndpoints = nil
@@ -257,14 +278,14 @@ func (pfcpSessionResponseStatus PFCPSessionResponseStatus) String() string {
 	}
 }
 
-func (smContext *SMContext) GetNodeIDByLocalSEID(seid uint64) pfcptype.NodeID {
+func (smContext *SMContext) GetPFCPSessionByLocalSEID(seid uint64) *PFCPSessionContext {
 	for _, pfcpCtx := range smContext.PFCPContext {
-		if pfcpCtx.LocalSEID == seid {
-			return pfcpCtx.NodeID
+		if pfcpCtx != nil && pfcpCtx.LocalSEID == seid {
+			return pfcpCtx
 		}
 	}
 
-	return pfcptype.NodeID{}
+	return nil
 }
 
 func (smContext *SMContext) AllocateLocalSEIDForUPPath(path UPPath) {

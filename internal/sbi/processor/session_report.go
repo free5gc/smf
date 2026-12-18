@@ -26,36 +26,40 @@ func (p *Processor) HandleSessionReportRequest(
 
 	localSEID := request.SEID()
 	smContext := smf_context.GetSMContextBySEID(localSEID)
-	if smContext == nil {
-		// TS 29.244 5.8.3: a report from a UPF without an established PFCP
-		// association is rejected with "No established PFCP Association".
-		// Another source keeps "Session context not found": it may be an
-		// associated UPF's F-SEID address (TS 29.244 5.8.1).
+
+	// Use the exact session selected by the local SEID. Resolving a Node ID
+	// again could select another address of a multi-address UPF.
+	var session *smf_context.PFCPSessionContext
+	if smContext != nil {
+		smContext.SMLock.Lock()
+		defer smContext.SMLock.Unlock()
+		session = smContext.GetPFCPSessionByLocalSEID(localSEID)
+	}
+	// Validate before returning the peer SEID or processing any report IEs.
+	// A different sender has no known peer SEID for this request (7.2.2.4.2).
+	unknownSession := session == nil || session.RemoteSEID == 0
+	if unknownSession || remote == nil || !session.MatchesReportSource(remote.IP) {
+		// TS 29.244 5.8.3 takes precedence for a known unassociated UPF.
 		if remote != nil && smf_context.IsUnassociatedPFCPSource(remote.IP) {
 			logger.PfcpLog.Warnf("reject PFCP Session Report Request from %v for SEID[%d]: no established PFCP association",
 				remote, localSEID)
 			return ie.CauseNoEstablishedPFCPAssociation, 0
 		}
-		logger.PfcpLog.Errorf("PFCP Session SEID[%d] not found", localSEID)
-		return ie.CauseSessionContextNotFound, 0
+		if unknownSession {
+			logger.PfcpLog.Errorf("PFCP Session SEID[%d] not found", localSEID)
+			return ie.CauseSessionContextNotFound, 0
+		}
+		logger.PfcpLog.Warnf("reject PFCP Session Report Request for SEID[%d] UPF[%s] from unexpected source %v",
+			localSEID, session.NodeID.String(), remote)
+		return ie.CauseRequestRejected, 0
 	}
 
-	smContext.SMLock.Lock()
-	defer smContext.SMLock.Unlock()
-
-	upfNodeID := smContext.GetNodeIDByLocalSEID(localSEID)
-	upfAddress := upfNodeID.ResolveNodeIdToIp()
-	if upfAddress.IsUnspecified() {
-		logger.PfcpLog.Errorf("no PFCP session found with local SEID %d", localSEID)
-		return ie.CauseNoEstablishedPFCPAssociation, 0
+	upfNodeID := session.NodeID
+	remoteSEID = session.RemoteSEID
+	if session.UPF == nil || session.UPF.IsAssociated() != nil {
+		logger.PfcpLog.Warnf("reject PFCP Session Report Request: UPF[%s] not associated", upfNodeID.String())
+		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID
 	}
-
-	pfcpContext := smContext.PFCPContext[upfAddress.String()]
-	if pfcpContext == nil {
-		logger.PfcpLog.Errorf("PFCP context for Node ID %s and local SEID %d not found", upfNodeID.String(), localSEID)
-		return ie.CauseNoEstablishedPFCPAssociation, 0
-	}
-	remoteSEID = pfcpContext.RemoteSEID
 
 	if request.ReportType == nil {
 		logger.PfcpLog.Error("PFCP Session Report Request is missing Report Type")
@@ -64,16 +68,6 @@ func (p *Processor) HandleSessionReportRequest(
 	if _, err := request.ReportType.ReportType(); err != nil {
 		logger.PfcpLog.Errorf("decode PFCP Session Report Request Report Type: %v", err)
 		return ie.CauseMandatoryIEIncorrect, remoteSEID
-	}
-
-	upf := smf_context.RetrieveUPFNodeByNodeID(upfNodeID)
-	if upf == nil {
-		logger.PfcpLog.Errorf("UPF[%s] not found", upfAddress)
-		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID
-	}
-	if err := upf.IsAssociated(); err != nil {
-		logger.PfcpLog.Warnf("PFCP Session Report Request rejected: %v", err)
-		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID
 	}
 
 	if request.ReportType.HasDLDR() && smContext.UpCnxState == models.Smf_PDUSess_UpCnxState_DEACTIVATED {
