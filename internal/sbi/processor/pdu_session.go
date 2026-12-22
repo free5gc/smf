@@ -1690,7 +1690,7 @@ func (p *Processor) makeEstRejectRes(
 	postSmContextsError := models.PostSmContextsResponse403{
 		JsonData: &models.Smf_PDUSess_SmContextCreateError{
 			Error:   sbiError,
-			N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
+			N1SmMsg: &models.RefToBinaryData{ContentId: "GSM_NAS"},
 		},
 	}
 	reject := &message.PDUSessEstRej{
