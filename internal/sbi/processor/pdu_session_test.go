@@ -523,7 +523,7 @@ func TestHandlePDUSessionSMContextCreate(t *testing.T) {
 							Detail: "N1 Message Error",
 							Cause:  "N1_SM_ERROR",
 						},
-						N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
+						N1SmMsg: &models.RefToBinaryData{ContentId: "GSM_NAS"},
 					},
 					BinaryDataN1SmMessage: &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buildPDUSessionEstablishmentReject(
 						10, 2, nasie.Cause5GSM_PDUSessTypeIpv4OnlyAllowed)},
