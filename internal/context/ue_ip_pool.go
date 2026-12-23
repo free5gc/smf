@@ -18,6 +18,9 @@ type UeIPPool struct {
 }
 
 func NewUEIPPool(factoryPool *factory.UEIPPool) *UeIPPool {
+	if factoryPool == nil {
+		return nil
+	}
 	_, ipNet, err := net.ParseCIDR(factoryPool.Cidr)
 	if err != nil {
 		logger.InitLog.Errorln(err)
