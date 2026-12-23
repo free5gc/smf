@@ -152,12 +152,21 @@ func TestN1N2TransferFailureNotification(t *testing.T) {
 		{"malformed JSON", APPLICATION_JSON, `{"cause":`, 400, "INVALID_MSG_FORMAT", nil},
 		{"null body", APPLICATION_JSON, "null", 400, "INVALID_MSG_FORMAT", nil},
 		{"wrong type", APPLICATION_JSON, `{"cause":1}`, 400, "INVALID_MSG_FORMAT", nil},
-		{"missing cause", APPLICATION_JSON, `{"n1n2MsgDataUri":"http://amf.example/1"}`, 400,
-			"MANDATORY_IE_MISSING", []models.InvalidParam{{Param: "/cause"}}},
-		{"missing URI", APPLICATION_JSON, `{"cause":"UE_NOT_RESPONDING"}`, 400,
-			"MANDATORY_IE_MISSING", []models.InvalidParam{{Param: "/n1n2MsgDataUri"}}},
-		{"both missing", APPLICATION_JSON, "{}", 400,
-			"MANDATORY_IE_MISSING", []models.InvalidParam{{Param: "/cause"}, {Param: "/n1n2MsgDataUri"}}},
+		{
+			"missing cause", APPLICATION_JSON, `{"n1n2MsgDataUri":"http://amf.example/1"}`, 400,
+			"MANDATORY_IE_MISSING",
+			[]models.InvalidParam{{Param: "/cause"}},
+		},
+		{
+			"missing URI", APPLICATION_JSON, `{"cause":"UE_NOT_RESPONDING"}`, 400,
+			"MANDATORY_IE_MISSING",
+			[]models.InvalidParam{{Param: "/n1n2MsgDataUri"}},
+		},
+		{
+			"both missing", APPLICATION_JSON, "{}", 400,
+			"MANDATORY_IE_MISSING",
+			[]models.InvalidParam{{Param: "/cause"}, {Param: "/n1n2MsgDataUri"}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
