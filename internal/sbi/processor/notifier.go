@@ -25,8 +25,11 @@ func (p *Processor) HandleN1N2TransferFailureNotification(
 ) {
 	// The session can be released during paging. Acknowledge late notifications
 	// so the AMF can clear the pending N1/N2 message.
-	if smf_context.GetSMContextByRef(smContextRef) == nil {
+	smContext := smf_context.GetSMContextByRef(smContextRef)
+	if smContext == nil {
 		logger.PduSessLog.Warnf("N1N2 transfer failure notification for unknown SM context[%s]", smContextRef)
+	} else if !smContext.ConsumeN1N2Failure(notification.N1n2MsgDataUri) {
+		logger.PduSessLog.Warnf("Ignoring unmatched N1N2 transfer failure for SM context[%s]", smContextRef)
 	} else {
 		logger.PduSessLog.Warnf(
 			"N1N2 transfer failed for SM context[%s]: cause[%s], N1N2 message[%s]",

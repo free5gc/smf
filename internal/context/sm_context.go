@@ -157,6 +157,11 @@ type SMContext struct {
 	// Client
 	CommunicationClientApiPrefix string
 
+	// The AMF can notify a previous failure while a new transfer holds SMLock
+	// waiting for the AMF's response. Keep callback correlation independent.
+	n1n2Mu         sync.Mutex
+	pendingN1N2URI string
+
 	AMFProfile         models.Nrf_NFDisc_NFProfile
 	SelectedPCFProfile models.Nrf_NFDisc_NFProfile
 	SelectedCHFProfile models.Nrf_NFDisc_NFProfile
@@ -270,6 +275,24 @@ type SMContext struct {
 
 	// lock
 	SMLock sync.Mutex
+}
+
+// SetPendingN1N2URI replaces the last downlink transfer URI, or clears it on completion.
+func (c *SMContext) SetPendingN1N2URI(uri string) {
+	c.n1n2Mu.Lock()
+	defer c.n1n2Mu.Unlock()
+	c.pendingN1N2URI = uri
+}
+
+// ConsumeN1N2Failure correlates and retires a transfer exactly once (TS 29.518, 6.1.6.2.30).
+func (c *SMContext) ConsumeN1N2Failure(uri string) bool {
+	c.n1n2Mu.Lock()
+	defer c.n1n2Mu.Unlock()
+	if uri == "" || uri != c.pendingN1N2URI {
+		return false
+	}
+	c.pendingN1N2URI = ""
+	return true
 }
 
 func GenerateTEID() (uint32, error) {

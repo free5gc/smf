@@ -67,3 +67,23 @@ func TestN1N2FailureNotificationURIIdentifiesSMContext(t *testing.T) {
 		n1N2FailureNotificationURI(smContext),
 	)
 }
+
+func TestN1N2TransferRetiredOnSuccessfulSetup(t *testing.T) {
+	const uri = "http://amf.example/n1-n2-messages/1"
+	sm := &smf_context.SMContext{Tunnel: &smf_context.UPTunnel{}}
+	sm.SetPendingN1N2URI(uri)
+	transfer := releasedTestSetupResponse(t).BinaryDataN2SmInformation.Content
+	require.NoError(t, smf_context.HandlePDUSessionResourceSetupResponseTransfer(transfer, sm))
+	require.False(t, sm.ConsumeN1N2Failure(uri), "ignore a late failure after successful activation")
+}
+
+func TestConcurrentN1N2FailuresMatchOnce(t *testing.T) {
+	const uri = "http://amf.example/n1-n2-messages/1"
+	sm := &smf_context.SMContext{}
+	sm.SetPendingN1N2URI(uri)
+	matches := make(chan bool, 2)
+	for range 2 {
+		go func() { matches <- sm.ConsumeN1N2Failure(uri) }()
+	}
+	require.NotEqual(t, <-matches, <-matches, "only one notification may consume the pending transfer")
+}

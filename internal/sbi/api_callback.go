@@ -71,18 +71,28 @@ func (s *Server) HTTPN1N2TransferFailureNotification(c *gin.Context) {
 		writeN1N2Problem(c, http.StatusBadRequest, "INVALID_MSG_FORMAT", "Expected a JSON notification object")
 		return
 	}
-	if notification.Cause == "" || notification.N1n2MsgDataUri == "" {
-		writeN1N2Problem(c, http.StatusBadRequest, "MANDATORY_IE_MISSING", "cause and n1n2MsgDataUri are required")
+	// TS 29.500 Table 5.2.7.2-1, note 1: identify each missing IE.
+	var missing []models.InvalidParam
+	if notification.Cause == "" {
+		missing = append(missing, models.InvalidParam{Param: "/cause"})
+	}
+	if notification.N1n2MsgDataUri == "" {
+		missing = append(missing, models.InvalidParam{Param: "/n1n2MsgDataUri"})
+	}
+	if len(missing) > 0 {
+		writeN1N2Problem(c, http.StatusBadRequest, "MANDATORY_IE_MISSING", "Missing required notification fields", missing...)
 		return
 	}
 
 	s.Processor().HandleN1N2TransferFailureNotification(c, c.Param("smContextRef"), *notification)
 }
 
-func writeN1N2Problem(c *gin.Context, status int, cause, detail string) {
+func writeN1N2Problem(c *gin.Context, status int, cause, detail string, invalidParams ...models.InvalidParam) {
 	c.Set(sbi.IN_PB_DETAILS_CTX_STR, cause)
 	c.Header("Content-Type", "application/problem+json")
-	c.JSON(status, models.ProblemDetails{Status: int32(status), Cause: cause, Detail: detail})
+	c.JSON(status, models.ProblemDetails{
+		Status: int32(status), Cause: cause, Detail: detail, InvalidParams: invalidParams,
+	})
 }
 
 // SubscriptionsPost -

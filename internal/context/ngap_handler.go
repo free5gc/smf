@@ -86,6 +86,7 @@ func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) err
 	}
 
 	ctx.UpCnxState = models.Smf_PDUSess_UpCnxState_ACTIVATED
+	ctx.SetPendingN1N2URI("")
 	for _, qos := range ctx.AdditionalQosFlows {
 		qos.State = QoSFlowSet
 	}

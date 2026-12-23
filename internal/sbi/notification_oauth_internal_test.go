@@ -139,20 +139,25 @@ func TestN1N2TransferFailureNotification(t *testing.T) {
 	})
 	mountCallbackRoutes(router, &Server{ServerSmf: &notificationTestApp{processor: &processor.Processor{}}}, self)
 
-	const valid = `{"cause":"UE_NOT_RESPONDING","n1n2MsgDataUri":"http://amf.example/n1-n2-messages/1"}`
+	const location = "http://amf.example/namf-comm/v1/ue-contexts/ue/n1-n2-messages/1"
+	const valid = `{"cause":"UE_NOT_RESPONDING","n1n2MsgDataUri":"` + location + `"}`
 	for _, tc := range []struct {
 		name, contentType, body string
 		status                  int
 		cause                   string
+		invalidParams           []models.InvalidParam
 	}{
-		{"unsupported media", "text/plain", valid, 415, "UNSUPPORTED_MEDIA_TYPE"},
-		{"missing media", "", valid, 415, "UNSUPPORTED_MEDIA_TYPE"},
-		{"malformed JSON", APPLICATION_JSON, `{"cause":`, 400, "INVALID_MSG_FORMAT"},
-		{"null body", APPLICATION_JSON, "null", 400, "INVALID_MSG_FORMAT"},
-		{"wrong type", APPLICATION_JSON, `{"cause":1}`, 400, "INVALID_MSG_FORMAT"},
-		{"missing cause", APPLICATION_JSON, `{"n1n2MsgDataUri":"http://amf.example/1"}`, 400, "MANDATORY_IE_MISSING"},
-		{"missing URI", APPLICATION_JSON, `{"cause":"UE_NOT_RESPONDING"}`, 400, "MANDATORY_IE_MISSING"},
-		{"both missing", APPLICATION_JSON, "{}", 400, "MANDATORY_IE_MISSING"},
+		{"unsupported media", "text/plain", valid, 415, "UNSUPPORTED_MEDIA_TYPE", nil},
+		{"missing media", "", valid, 415, "UNSUPPORTED_MEDIA_TYPE", nil},
+		{"malformed JSON", APPLICATION_JSON, `{"cause":`, 400, "INVALID_MSG_FORMAT", nil},
+		{"null body", APPLICATION_JSON, "null", 400, "INVALID_MSG_FORMAT", nil},
+		{"wrong type", APPLICATION_JSON, `{"cause":1}`, 400, "INVALID_MSG_FORMAT", nil},
+		{"missing cause", APPLICATION_JSON, `{"n1n2MsgDataUri":"http://amf.example/1"}`, 400,
+			"MANDATORY_IE_MISSING", []models.InvalidParam{{Param: "/cause"}}},
+		{"missing URI", APPLICATION_JSON, `{"cause":"UE_NOT_RESPONDING"}`, 400,
+			"MANDATORY_IE_MISSING", []models.InvalidParam{{Param: "/n1n2MsgDataUri"}}},
+		{"both missing", APPLICATION_JSON, "{}", 400,
+			"MANDATORY_IE_MISSING", []models.InvalidParam{{Param: "/cause"}, {Param: "/n1n2MsgDataUri"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
@@ -166,6 +171,7 @@ func TestN1N2TransferFailureNotification(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &problem))
 			require.Equal(t, int32(tc.status), problem.Status)
 			require.Equal(t, tc.cause, problem.Cause)
+			require.Equal(t, tc.invalidParams, problem.InvalidParams)
 			require.Equal(t, tc.cause, metric)
 		})
 	}
@@ -181,8 +187,25 @@ func TestN1N2TransferFailureNotification(t *testing.T) {
 		require.Empty(t, rec.Body.Bytes())
 		require.Nil(t, metric)
 	}
-	t.Run("valid", post)
-	t.Run("duplicate", post)
+	t.Run("matching notification consumes the transfer", func(t *testing.T) {
+		session.SetPendingN1N2URI(location)
+		post(t)
+		require.False(t, session.ConsumeN1N2Failure(location))
+		post(t) // Duplicate remains idempotent.
+	})
+	t.Run("stale notification preserves newer transfer", func(t *testing.T) {
+		const newer = "http://amf.example/namf-comm/v1/ue-contexts/ue/n1-n2-messages/2"
+		session.SetPendingN1N2URI(location)
+		session.SetPendingN1N2URI(newer)
+		post(t)
+		require.True(t, session.ConsumeN1N2Failure(newer))
+	})
+	t.Run("different UE with same message ID", func(t *testing.T) {
+		const other = "http://amf.example/namf-comm/v1/ue-contexts/other/n1-n2-messages/1"
+		session.SetPendingN1N2URI(other)
+		post(t)
+		require.True(t, session.ConsumeN1N2Failure(other))
+	})
 	smf_context.RemoveSMContext(session.Ref)
 	require.Nil(t, smf_context.GetSMContextByRef(session.Ref))
 	t.Run("released context", post)

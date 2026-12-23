@@ -51,9 +51,17 @@ func (s *namfService) getCommunicationClient(uri string) *Comm.APIClient {
 func (s *namfService) N1N2MessageTransfer(
 	ctx context.Context, supi string, n1n2Request models.N1N2MessageTransferRequestBody, apiPrefix string,
 ) (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+	data, _, err := s.N1N2MessageTransferWithLocation(ctx, supi, n1n2Request, apiPrefix)
+	return data, err
+}
+
+// N1N2MessageTransferWithLocation also returns the 202 resource URI for failure notifications.
+func (s *namfService) N1N2MessageTransferWithLocation(
+	ctx context.Context, supi string, n1n2Request models.N1N2MessageTransferRequestBody, apiPrefix string,
+) (*models.Amf_Comm_N1N2MessageTransferRspData, string, error) {
 	client := s.getCommunicationClient(apiPrefix)
 	if client == nil {
-		return nil, fmt.Errorf("N1N2MessageTransfer client is nil: (%v)", apiPrefix)
+		return nil, "", fmt.Errorf("N1N2MessageTransfer client is nil: (%v)", apiPrefix)
 	}
 
 	n1n2MessageTransferRequest := &Comm.N1N2MessageTransferRequest{
@@ -63,10 +71,10 @@ func (s *namfService) N1N2MessageTransfer(
 
 	rsp, err := client.N1N2MessageCollectionCollectionApi.N1N2MessageTransfer(ctx, n1n2MessageTransferRequest)
 	if err != nil || rsp == nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	return rsp.Amf_Comm_N1N2MessageTransferRspData, err
+	return rsp.Amf_Comm_N1N2MessageTransferRspData, rsp.Location, nil
 }
 
 func (s *namfService) getEventExposureClient(uri string) *EvtExpos.APIClient {

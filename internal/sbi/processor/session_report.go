@@ -151,7 +151,7 @@ func (p *Processor) notifyAMFOfDownlinkData(smContext *smf_context.SMContext) er
 	if err != nil {
 		return fmt.Errorf("get NAMF_COMM token context: %w", err)
 	}
-	response, err := p.Consumer().N1N2MessageTransfer(
+	response, location, err := p.Consumer().N1N2MessageTransferWithLocation(
 		ctx, smContext.Supi, request, smContext.CommunicationClientApiPrefix,
 	)
 	if err != nil {
@@ -161,8 +161,14 @@ func (p *Processor) notifyAMFOfDownlinkData(smContext *smf_context.SMContext) er
 		return fmt.Errorf("N1N2 Message Transfer returned no response")
 	}
 
+	// Only a 202 response supplies a Location. A synchronous transfer or a
+	// missing Location must not leave an earlier transfer eligible to match.
+	smContext.SetPendingN1N2URI(location)
 	switch response.Cause {
 	case models.Amf_Comm_N1N2MessageTransferCause_ATTEMPTING_TO_REACH_UE:
+		if location == "" {
+			logger.PfcpLog.Warn("AMF omitted Location for pending N1N2 transfer")
+		}
 		logger.PfcpLog.Infof("AMF is attempting to reach the UE")
 	case models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING:
 		logger.PfcpLog.Warn("UE is not responding to AMF paging")
