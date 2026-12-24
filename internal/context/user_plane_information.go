@@ -394,6 +394,12 @@ func (upi *UserPlaneInformation) UpNodesFromConfiguration(upTopology *factory.Us
 		candidateUPFIPToName[ip] = name
 	}
 
+	for _, link := range upTopology.Links {
+		if link == nil {
+			return fmt.Errorf("invalid links entry: nil entry")
+		}
+	}
+
 	createdUPFs := make([]*UPF, 0)
 	cleanupCreatedUPFs := func() {
 		for _, upf := range createdUPFs {
@@ -402,6 +408,10 @@ func (upi *UserPlaneInformation) UpNodesFromConfiguration(upTopology *factory.Us
 	}
 
 	for name, node := range upTopology.UPNodes {
+		if node == nil {
+			cleanupCreatedUPFs()
+			return fmt.Errorf("invalid upNode %s: nil entry", name)
+		}
 		if _, ok := candidateUPNodes[name]; ok {
 			logger.InitLog.Warningf("Node [%s] already exists in SMF.\n", name)
 			continue
@@ -411,6 +421,12 @@ func (upi *UserPlaneInformation) UpNodesFromConfiguration(upTopology *factory.Us
 		upNode.Type = UPNodeType(node.Type)
 		switch upNode.Type {
 		case UPNODE_UPF:
+			for _, interfaceUpfInfo := range node.InterfaceUpfInfoList {
+				if interfaceUpfInfo == nil {
+					cleanupCreatedUPFs()
+					return fmt.Errorf("invalid interfaces entry for upNode %s: nil entry", name)
+				}
+			}
 			upNode.NupfEeApiRoot = node.NupfEeApiRoot
 			// ParseIp() always return 16 bytes
 			// so we can't use the length of return ip to separate IPv4 and IPv6
@@ -444,6 +460,14 @@ func (upi *UserPlaneInformation) UpNodesFromConfiguration(upTopology *factory.Us
 			createdUPFs = append(createdUPFs, upNode.UPF)
 			snssaiInfos := make([]*SnssaiUPFInfo, 0)
 			for _, snssaiInfoConfig := range node.SNssaiInfos {
+				if snssaiInfoConfig == nil {
+					cleanupCreatedUPFs()
+					return fmt.Errorf("invalid sNssaiUpfInfos entry for upNode %s: nil entry", name)
+				}
+				if snssaiInfoConfig.SNssai == nil {
+					cleanupCreatedUPFs()
+					return fmt.Errorf("invalid sNssaiUpfInfos entry for upNode %s: nil sNssai", name)
+				}
 				snssaiInfo := &SnssaiUPFInfo{
 					SNssai: &SNssai{
 						Sst: snssaiInfoConfig.SNssai.Sst,
@@ -453,6 +477,10 @@ func (upi *UserPlaneInformation) UpNodesFromConfiguration(upTopology *factory.Us
 				}
 
 				for _, dnnInfoConfig := range snssaiInfoConfig.DnnUpfInfoList {
+					if dnnInfoConfig == nil {
+						cleanupCreatedUPFs()
+						return fmt.Errorf("invalid dnnUpfInfoList entry for upNode %s: nil entry", name)
+					}
 					ueIPPools := make([]*UeIPPool, 0)
 					staticUeIPPools := make([]*UeIPPool, 0)
 					for _, pool := range dnnInfoConfig.Pools {
