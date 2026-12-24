@@ -231,6 +231,7 @@ func (p *Processor) startChargingRelease(ctx context.Context, smContext *smf_con
 			return fmt.Errorf("charging release blocked by an unsettled update")
 		}
 	}
+	discardMismatchedUsage(smContext, 0)
 	reports := smContext.UrrReports
 	usage := buildMultiUnitUsage(smContext, reports)
 	work := p.newChargingWork(smContext, smf_context.CHARGING_RELEASE, usage, len(reports))
@@ -242,11 +243,24 @@ func (p *Processor) startChargingRelease(ctx context.Context, smContext *smf_con
 	return err
 }
 
+// ReportUsageAndUpdateQuota requires SMLock.
 func (p *Processor) ReportUsageAndUpdateQuota(smContext *smf_context.SMContext) {
 	if state, lastErr := smContext.ChargingReleaseResult(); state == smf_context.ChargingReleaseAbandoned {
 		p.dropChargingReports(smContext, lastErr)
 		return
 	}
+	if value, pending := p.chargingWork.Load(smContext.Ref); pending {
+		work := value.(*chargingWork)
+		if work.sm == smContext {
+			prefix := 0
+			if !work.usageConsumed {
+				prefix = len(work.reports)
+			}
+			discardMismatchedUsage(smContext, prefix)
+			return
+		}
+	}
+	discardMismatchedUsage(smContext, 0)
 	reports := smContext.UrrReports
 	usage := buildMultiUnitUsage(smContext, reports)
 	if len(usage) == 0 {
@@ -255,6 +269,27 @@ func (p *Processor) ReportUsageAndUpdateQuota(smContext *smf_context.SMContext) 
 	if _, err := p.sendChargingUpdate(smContext, usage, len(reports)); err != nil {
 		logger.ChargingLog.Errorf("Send Charging Data Request[Update] failed: %v", err)
 	}
+}
+
+// Keep the unacknowledged prefix intact even if ownership changes during backoff.
+func discardMismatchedUsage(sm *smf_context.SMContext, prefix int) {
+	if prefix >= len(sm.UrrReports) {
+		return
+	}
+	kept := slices.DeleteFunc(sm.UrrReports[prefix:], func(ur smf_context.UsageReport) bool {
+		return mismatchedUsageUPF(ur, sm.ChargingInfo[ur.UrrId])
+	})
+	sm.UrrReports = sm.UrrReports[:prefix+len(kept)]
+}
+
+func mismatchedUsageUPF(ur smf_context.UsageReport, info *smf_context.ChargingInfo) bool {
+	if info == nil || ur.UpfId == "" || info.UpfId == "" || ur.UpfId == info.UpfId {
+		return false
+	}
+	logger.ChargingLog.Warnf("Usage report UPF mismatch for URR[%d] RG[%d]: "+
+		"report.UpfId=%s chargingInfo.UpfId=%s reportType=%s",
+		ur.UrrId, info.RatingGroup, ur.UpfId, info.UpfId, ur.ReportTpye)
+	return true
 }
 
 func buildMultiUnitUsage(
@@ -304,10 +339,8 @@ func buildMultiUnitUsage(
 				continue
 			}
 
-			if ur.UpfId != "" && chgInfo.UpfId != "" && ur.UpfId != chgInfo.UpfId {
-				logger.ChargingLog.Warnf("Usage report UPF mismatch for URR[%d] RG[%d]: "+
-					"report.UpfId=%s chargingInfo.UpfId=%s reportType=%s",
-					ur.UrrId, chgInfo.RatingGroup, ur.UpfId, chgInfo.UpfId, ur.ReportTpye)
+			if mismatchedUsageUPF(ur, chgInfo) {
+				continue
 			}
 
 			if chgInfo.ChargingLevel == smf_context.FlowCharging &&

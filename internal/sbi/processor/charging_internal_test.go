@@ -486,6 +486,54 @@ func TestDeletingTIURRStopsTimersButKeepsFinalChargingIdentity(t *testing.T) {
 	require.Empty(t, sm.UrrTable[upfID])
 }
 
+func TestBuildMultiUnitUsageChecksReportingUPF(t *testing.T) {
+	const (
+		upfA  = "ac74c278-b8fe-4e54-a434-00915a9ca8c1"
+		upfB  = "ce40d8b3-8686-4e67-bd94-5e95695bc3cb"
+		final = models.Chf_ConvCharging_TriggerType_FINAL
+	)
+	sm := &smf_context.SMContext{
+		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
+			1: {RatingGroup: 5, UpfId: upfA},
+			2: {RatingGroup: 5, UpfId: upfB},
+			3: {RatingGroup: 5},
+		},
+	}
+	mismatch := smf_context.UsageReport{UrrId: 1, UpfId: upfB, ReportTpye: final, TotalVolume: 100}
+	t.Run("mismatch only", func(t *testing.T) {
+		require.Empty(t, buildMultiUnitUsage(sm, []smf_context.UsageReport{mismatch}))
+	})
+
+	for _, tc := range []struct {
+		name    string
+		reports []smf_context.UsageReport
+		wantUPF string
+	}{
+		{"same group and reporting UPF", []smf_context.UsageReport{
+			mismatch, {UrrId: 2, UpfId: upfB, ReportTpye: final, TotalVolume: 20},
+		}, upfB},
+		{"missing reporter", []smf_context.UsageReport{
+			{UrrId: 1, ReportTpye: final, TotalVolume: 20},
+		}, upfA},
+		{"missing owner", []smf_context.UsageReport{
+			{UrrId: 3, UpfId: upfB, ReportTpye: final, TotalVolume: 20},
+		}, upfB},
+		{"both missing", []smf_context.UsageReport{
+			{UrrId: 3, ReportTpye: final, TotalVolume: 20},
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := buildMultiUnitUsage(sm, tc.reports)
+			require.Len(t, usage, 1)
+			require.Equal(t, int32(5), usage[0].RatingGroup)
+			require.Equal(t, tc.wantUPF, usage[0].UPFID)
+			require.Len(t, usage[0].UsedUnitContainer, 1)
+			require.Equal(t, uint64(20), usage[0].UsedUnitContainer[0].TotalVolume)
+			require.Nil(t, usage[0].RequestedUnit)
+		})
+	}
+}
+
 func TestStaticAnchorsKeepSeparateChargingUPFIdentity(t *testing.T) {
 	sm := &smf_context.SMContext{
 		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
@@ -509,6 +557,85 @@ func TestStaticAnchorsKeepSeparateChargingUPFIdentity(t *testing.T) {
 }
 
 // Request replay and background retries.
+
+func TestChargingDiscardsMismatchedUsage(t *testing.T) {
+	p, sm, upfs := quotaChargingSession(t, 2)
+	valid := sm.UrrReports[1]
+	sm.UrrReports = nil
+	reporter := upfs[1]
+	ip := reporter.NodeID.ResolveNodeIdToIp()
+	delete(sm.PFCPContext, ip.String())
+	sm.AllocateLocalSEIDForUPPath(smf_context.UPPath{{NodeID: reporter.NodeID, UPF: reporter}})
+	session := sm.PFCPContext[ip.String()]
+	session.RemoteSEID = 201
+
+	var calls atomic.Int32
+	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var request models.Chf_ConvCharging_ChargingDataRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode charging request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		n := calls.Add(1)
+		usage := request.MultipleUnitUsage
+		release := strings.HasSuffix(r.URL.Path, "/release")
+		want := uint64(40)
+		if release {
+			want = 15
+		}
+		if len(usage) != 1 || usage[0].UPFID != reporter.UUID() || usage[0].RatingGroup != 10 ||
+			len(usage[0].UsedUnitContainer) != 1 || usage[0].UsedUnitContainer[0].TotalVolume != want {
+			t.Errorf("unexpected usage: %+v", usage)
+		}
+		if release {
+			if n != 2 || len(usage) != 1 || usage[0].RequestedUnit != nil {
+				t.Errorf("unexpected release: %+v", request)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if n != 1 || !strings.HasSuffix(r.URL.Path, "/update") {
+			t.Errorf("unexpected request %d to %s", n, r.URL.Path)
+		}
+		chargingSuccess(t, w, &request)
+	})
+	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+
+	report := func(id, seq uint32, volume uint64) *ie.IE {
+		end := time.Now()
+		return ie.NewUsageReportWithinSessionReportRequest(
+			ie.NewURRID(id), ie.NewURSEQN(seq), ie.NewUsageReportTrigger(0, 1, 0),
+			ie.NewStartTime(end.Add(-time.Second)), ie.NewEndTime(end),
+			ie.NewVolumeMeasurement(1, volume, 0, 0, 0, 0, 0))
+	}
+	for i := uint32(0); i < 4; i++ {
+		ies := []*ie.IE{ie.NewReportType(0, 0, 1, 0), report(1, i, 999)}
+		if i == 3 {
+			ies = append(ies, report(2, 0, 40))
+		}
+		req := message.NewSessionReportRequest(0, 0, session.LocalSEID, i+1, 0, ies...)
+		cause, seid := p.HandleSessionReportRequest(req, &net.UDPAddr{IP: ip, Port: 8805})
+		require.Equal(t, ie.CauseRequestAccepted, cause)
+		require.Equal(t, session.RemoteSEID, seid)
+		require.Empty(t, sm.UrrReports)
+		if i < 3 {
+			require.Zero(t, calls.Load())
+		}
+	}
+	require.Equal(t, int32(1), calls.Load())
+
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	valid.ReportTpye = models.Chf_ConvCharging_TriggerType_FINAL
+	valid.TotalVolume = 15
+	bad := valid
+	bad.UrrId, bad.TotalVolume = 1, 999
+	sm.UrrReports = append(sm.UrrReports, valid, bad)
+	require.NoError(t, p.ReleaseChargingSession(sm))
+	require.Equal(t, int32(2), calls.Load())
+	require.Empty(t, sm.UrrReports)
+}
 
 func TestChargingUpdateFailureBlocksLaterAccounting(t *testing.T) {
 	p, sm := chargingReleaseOrderSession(t)
@@ -675,6 +802,11 @@ func TestChargingUpdateInProgressBlocksOtherAccounting(t *testing.T) {
 
 func TestChargingRetryRetriesExactRequestAndPreservesNewUsage(t *testing.T) {
 	p, sm := chargingReleaseOrderSession(t)
+	const owner = "ac74c278-b8fe-4e54-a434-00915a9ca8c1"
+	const replacement = "ce40d8b3-8686-4e67-bd94-5e95695bc3cb"
+	sm.ChargingInfo[1].UpfId = owner
+	sm.UrrReports[0].UpfId = owner
+	first := sm.UrrReports[0]
 	var calls atomic.Int32
 	bodies := make(chan []byte, 3)
 	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -706,11 +838,18 @@ func TestChargingRetryRetriesExactRequestAndPreservesNewUsage(t *testing.T) {
 	})
 	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, newCHF.URL)
 	sm.SNssai.Sd = "abcdef"
+	// A changed owner must not invalidate the already submitted prefix.
+	sm.ChargingInfo[1].UpfId = replacement
 	extra := smf_context.UsageReport{
-		UrrId: 1, UpfId: "upf-a", TotalVolume: 20,
+		UrrId: 1, UpfId: replacement, TotalVolume: 20,
 		ReportTpye: models.Chf_ConvCharging_TriggerType_FINAL,
 	}
-	sm.UrrReports = append(sm.UrrReports, extra)
+	bad := first
+	bad.TotalVolume = 999
+	sm.UrrReports = append(sm.UrrReports, bad, extra, bad)
+	p.ReportUsageAndUpdateQuota(sm)
+	require.Equal(t, []smf_context.UsageReport{first, extra}, sm.UrrReports)
+	require.Equal(t, []smf_context.UsageReport{first}, work.reports)
 	p.retryPendingCharging(context.Background(), time.Now())
 	require.Equal(t, int32(1), calls.Load(), "honor backoff")
 	retryChargingNow(p)
@@ -726,6 +865,9 @@ func TestChargingRetryRetriesExactRequestAndPreservesNewUsage(t *testing.T) {
 	require.NoError(t, json.Unmarshal(<-bodies, &flushed))
 	require.Equal(t, int32(2), flushed.InvocationSequenceNumber)
 	require.False(t, flushed.RetransmissionIndicator)
+	require.Len(t, flushed.MultipleUnitUsage, 1)
+	require.Equal(t, replacement, flushed.MultipleUnitUsage[0].UPFID)
+	require.Len(t, flushed.MultipleUnitUsage[0].UsedUnitContainer, 1)
 	require.Equal(t, uint64(20), flushed.MultipleUnitUsage[0].UsedUnitContainer[0].TotalVolume)
 	require.Empty(t, sm.UrrReports)
 	state, lastErr := sm.ChargingUpdateResult()
