@@ -101,10 +101,12 @@ func TestBuildSessionModificationRequestMapsUpdatesDirectly(t *testing.T) {
 	require.Equal(t, context.RULE_UPDATE, far.State)
 	require.Equal(t, context.RULE_QUERY, smContext.GetUrrState(upfUUID, urr.URRID))
 	require.Equal(t, context.RULE_INITIAL, bar.State)
+	require.True(t, far.ForwardingParameters.SendEndMarker, "kept until the UPF accepts the request")
 	changes.Commit()
 	require.Equal(t, context.RULE_CREATE, bar.State)
 	require.Equal(t, context.RULE_CREATE, far.State)
 	require.Equal(t, context.RULE_CREATE, smContext.GetUrrState(upfUUID, urr.URRID))
+	require.False(t, far.ForwardingParameters.SendEndMarker, "asked once per AN tunnel switch")
 }
 
 func TestBuildSessionModificationUpdateURRKeepsVolumeThresholdSemantics(t *testing.T) {
