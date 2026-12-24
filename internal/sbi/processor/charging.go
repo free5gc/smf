@@ -40,7 +40,7 @@ type chargingWork struct {
 	reports       []smf_context.UsageReport
 	usageConsumed bool
 	quotaDelivery bool
-	chfResponse   []byte
+	chfResponse   *models.Chf_ConvCharging_ChargingDataResponse
 	owners        map[chargingOwner][]*smf_context.URR
 	bindings      map[string]*chargingQuotaTarget
 	prepared      bool
@@ -478,10 +478,9 @@ func (p *Processor) runChargingWork(
 				}
 			}
 		}
-		work.chfResponse, err = json.Marshal(rsp)
-		if err != nil {
-			return nil, err
-		}
+		// Keep the decoded response. The generated model's omitempty tags
+		// would discard explicit empty trigger lists during JSON serialization.
+		work.chfResponse = rsp
 	}
 	// Removal is tied to the captured batch, never the queue length at retry time.
 	if !work.usageConsumed {
@@ -497,10 +496,7 @@ func (p *Processor) runChargingWork(
 		sm.FinishChargingRelease(nil)
 		return nil, nil
 	}
-	if err = json.Unmarshal(work.chfResponse, &response); err != nil {
-		work.retryable = false
-		return nil, err
-	}
+	response = work.chfResponse
 	// Trigger-only ULCL notifications precede PFCP establishment and have no
 	// usage batch/quota continuation. Preserve their notification behavior.
 	if work.quotaDelivery {
