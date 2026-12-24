@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/nrf/NFDisc"
+	"github.com/free5gc/openapi/testutil"
 	"github.com/free5gc/util/nfheartbeat"
 )
 
@@ -324,16 +326,24 @@ func TestRegisterNFInstance(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			consumer := newNrfTestConsumer(t)
+			nrfURI := testNrfUri
+			if tt.applyOAuth2 && tt.wantOAuth2 {
+				nrfURI = strings.Replace(testNrfUri, "http:", "https:", 1)
+				consumer.Context().NrfUri = nrfURI
+				consumer.Context().URIScheme = "https"
+				testutil.NewTLS(t).Configure(t, nrfURI)
+				openapi.InterceptInnerHttp2Client(t, true)
+			}
 			if tt.applyOAuth2 && tt.wantOAuth2 {
 				consumer.Context().NrfCertPem = newNRFOAuthCertificate(t, uuid.NewString())
 			}
 
-			reply := gock.New(testNrfUri).
+			reply := gock.New(nrfURI).
 				Put(testNfIdPath).
 				Reply(tt.status).
 				JSON(tt.body)
 			if tt.status == http.StatusCreated {
-				reply.SetHeader("Location", testNrfUri+"/nnrf-nfm/v1/nf-instances/"+otherNfId)
+				reply.SetHeader("Location", nrfURI+"/nnrf-nfm/v1/nf-instances/"+otherNfId)
 			}
 
 			if err := consumer.RegisterNFInstance(testCtx(t), tt.applyOAuth2); err != nil {
@@ -359,7 +369,12 @@ func TestRegisterNFInstance(t *testing.T) {
 func TestRegisterNFInstanceRejectsInvalidOAuthConfiguration(t *testing.T) {
 	consumer := newNrfTestConsumer(t)
 	consumer.Context().NrfCertPem = ""
-	gock.New(testNrfUri).Put(testNfIdPath).Reply(http.StatusCreated).
+	nrfURI := strings.Replace(testNrfUri, "http:", "https:", 1)
+	consumer.Context().NrfUri = nrfURI
+	consumer.Context().URIScheme = models.UriScheme_HTTPS
+	testutil.NewTLS(t).Configure(t, nrfURI)
+	openapi.InterceptInnerHttp2Client(t, true)
+	gock.New(nrfURI).Put(testNfIdPath).Reply(http.StatusCreated).
 		JSON(nfProfileJSON(15, map[string]any{"oauth2": true}))
 	err := consumer.RegisterNFInstance(testCtx(t), true)
 	require.ErrorContains(t, err, "NRF certificate path is empty")

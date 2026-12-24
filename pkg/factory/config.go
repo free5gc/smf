@@ -379,6 +379,8 @@ func (s *Sbi) validate() (bool, error) {
 }
 
 type Tls struct {
+	// Ca enables SBI mutual TLS using this trust bundle and the existing Pem/Key.
+	Ca     string `yaml:"ca,omitempty" valid:"optional"`
 	Verify bool   `yaml:"verify,omitempty" valid:"type(bool)"`
 	Pem    string `yaml:"pem,omitempty" valid:"type(string),minstringlength(1),required"`
 	Key    string `yaml:"key,omitempty" valid:"type(string),minstringlength(1),required"`
@@ -1163,4 +1165,18 @@ func (c *Config) GetTLSVerify() bool {
 	defer c.RUnlock()
 	return c.Configuration != nil && c.Configuration.Sbi != nil &&
 		c.Configuration.Sbi.Tls != nil && c.Configuration.Sbi.Tls.Verify
+}
+
+// GetTLSCAPath returns the opt-in SBI mutual TLS trust bundle. It is separate
+// from nrfCertPem, which authenticates the NRF's JWT signing identity.
+func (c *Config) GetTLSCAPath() string {
+	if c == nil {
+		return ""
+	}
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration == nil || c.Configuration.Sbi == nil || c.Configuration.Sbi.Tls == nil {
+		return ""
+	}
+	return c.Configuration.Sbi.Tls.Ca
 }
