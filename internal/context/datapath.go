@@ -13,8 +13,14 @@ import (
 	"github.com/free5gc/smf/pkg/factory"
 )
 
-// Refer to TS 23.501 5.7.4
+// Refer to TS 23.501 Table 5.7.4-1, resource types GBR and Delay-critical GBR.
+//
+// The values are not contiguous and the set has grown across releases, so the standardized GBR
+// 5QIs are enumerated rather than range-checked. A 5QI may also be non-standardized, in which
+// case the resource type is not derivable from the value, so this stays a list of known
+// standardized GBR values rather than an inference.
 var standardGbr5QIs = map[int32]struct{}{
+	// GBR
 	1:  {},
 	2:  {},
 	3:  {},
@@ -22,12 +28,22 @@ var standardGbr5QIs = map[int32]struct{}{
 	65: {},
 	66: {},
 	67: {},
-	75: {},
 	71: {},
 	72: {},
 	73: {},
 	74: {},
+	75: {},
 	76: {},
+	// Delay-critical GBR
+	82: {},
+	83: {},
+	84: {},
+	85: {},
+	86: {},
+	87: {},
+	88: {},
+	89: {},
+	90: {},
 }
 
 // GTPTunnel represents the GTP tunnel information
