@@ -1,6 +1,10 @@
 package context
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
+
 	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/ngap/aper"
 	ngapie "github.com/free5gc/ngap/ie"
@@ -64,10 +68,31 @@ func (q *QoSFlow) BuildNasQoSDesc(opCode nasie.QfdOpCode) (nasie.QosFlowDesc, er
 	}
 
 	if q.IsGBRFlow() && q.QoSProfile != nil {
-		qosDesc.GFBRDownlink = q.QoSProfile.GbrDl
-		qosDesc.GFBRUplink = q.QoSProfile.GbrUl
-		qosDesc.MFBRDownlink = q.QoSProfile.MaxbrDl
-		qosDesc.MFBRUplink = q.QoSProfile.MaxbrUl
+		for _, rate := range []struct {
+			value  string
+			target *string
+		}{
+			{q.QoSProfile.GbrDl, &qosDesc.GFBRDownlink},
+			{q.QoSProfile.GbrUl, &qosDesc.GFBRUplink},
+			{q.QoSProfile.MaxbrDl, &qosDesc.MFBRDownlink},
+			{q.QoSProfile.MaxbrUl, &qosDesc.MFBRUplink},
+		} {
+			if rate.value == "" {
+				continue
+			}
+			fields := strings.Fields(rate.value)
+			if len(fields) == 2 {
+				if _, err := strconv.ParseUint(fields[0], 10, 63); err == nil {
+					*rate.target = rate.value
+					continue
+				}
+			}
+			kbps, err := util.BitRateTokbps(rate.value)
+			if err != nil {
+				return qosDesc, fmt.Errorf("NAS QoS bitrate %q: %w", rate.value, err)
+			}
+			*rate.target = fmt.Sprintf("%d Kbps", kbps)
+		}
 	}
 	return qosDesc, nil
 }
