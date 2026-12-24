@@ -139,7 +139,14 @@ func buildSecurityIndication(ctx *SMContext) *ngapie.SecurityIndication {
 }
 
 func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error) {
-	ANUPF := ctx.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
+	if ctx == nil || ctx.Tunnel == nil {
+		return nil, fmt.Errorf("no user-plane tunnel for PDU session")
+	}
+	defaultPath := ctx.Tunnel.DataPathPool.GetDefaultPath()
+	if defaultPath == nil || defaultPath.FirstDPNode == nil || defaultPath.FirstDPNode.UPF == nil {
+		return nil, fmt.Errorf("no default user-plane datapath for PDU session")
+	}
+	ANUPF := defaultPath.FirstDPNode
 	UpNode := ANUPF.UPF
 	teidOctForSplitPDUSession := make([]byte, 4)
 	binary.BigEndian.PutUint32(teidOctForSplitPDUSession, ctx.LocalULTeidForSplitPDUSession)
