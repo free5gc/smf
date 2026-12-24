@@ -690,8 +690,10 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				if dataPath.Activated {
 					for curDataPathNode := dataPath.FirstDPNode; curDataPathNode != nil; curDataPathNode = curDataPathNode.Next() {
 						if curDataPathNode.IsANUPF() {
-							urrList = append(urrList, curDataPathNode.UpLinkTunnel.PDR.URR...)
-							p.QueryReport(smContext, curDataPathNode.UPF, urrList, models.Chf_ConvCharging_TriggerType_USER_LOCATION_CHANGE)
+							rules := pfcpStateForNode(pathRules, curDataPathNode)
+							rules.urrList = append(rules.urrList, curDataPathNode.UpLinkTunnel.PDR.URR...)
+							p.QueryReport(smContext, rules.upf, rules.urrList,
+								models.Chf_ConvCharging_TriggerType_USER_LOCATION_CHANGE)
 						}
 					}
 				}
@@ -702,9 +704,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		// Set FAR and An, N3 Release Info
 		// TODO: Deactivate all datapath in ANUPF
-		farList = []*smf_context.FAR{}
-		for _, dataPath := range smContext.Tunnel.DataPathPool {
-			ANUPF := dataPath.FirstDPNode
+		for _, ANUPF := range append(masterAccessNodes(smContext), secondaryAccessNodes(smContext)...) {
 			DLPDR := ANUPF.DownLinkTunnel.PDR
 			if DLPDR == nil {
 				smContext.Log.Warnf("Access network resource is released")
@@ -713,7 +713,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				DLPDR.FAR.ApplyAction.Forw = false
 				DLPDR.FAR.ApplyAction.Buff = true
 				DLPDR.FAR.ApplyAction.Nocp = true
-				farList = append(farList, DLPDR.FAR)
+				rules := pfcpStateForNode(pathRules, ANUPF)
+				rules.farList = append(rules.farList, DLPDR.FAR)
 				sendPFCPModification = true
 				smContext.SetState(smf_context.PFCPModification)
 			}
@@ -1087,14 +1088,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// Wait till the state becomes Active again
 		// TODO: implement sleep wait in concurrent architecture
 
-		for _, dataPath := range tunnel.DataPathPool {
-			if dataPath.Activated {
-				ANUPF := dataPath.FirstDPNode
-				DLPDR := ANUPF.DownLinkTunnel.PDR
-
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
-			}
+		for _, ANUPF := range masterAccessNodes(smContext) {
+			pfcpStateForNode(pathRules, ANUPF).addPDRs(ANUPF.DownLinkTunnel.PDR)
 		}
 
 		// remove indirect forwarding path

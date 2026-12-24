@@ -308,17 +308,22 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	}
 }
 
+// BuildPDUSessionResourceModifyConfirmTransfer confirms the return of the QoS
+// flows qfis to the master bearer. Its UL NG-U UP TNL Information is the UPF's
+// endpoint of that bearer (TS 38.413 V17.15.0 §9.3.4.7), which the PDU Session
+// Resource Setup Request gave: it also carries the flows that never moved, so
+// it does not depend on the access UPFs of those that return.
 func BuildPDUSessionResourceModifyConfirmTransfer(
 	ctx *SMContext,
 	tunnel *UPTunnel,
 	localULTeid uint32,
 	qfis map[uint8]bool,
 ) ([]byte, error) {
-	qosList, owner, err := modifyConfirmFlows(tunnel, qfis)
+	qosList, _, err := modifyConfirmFlows(tunnel, qfis)
 	if err != nil {
 		return nil, err
 	}
-	ul, err := upfEndOfTunnel(ctx, owner, UplinkChooseID, localULTeid)
+	ul, err := upfEndOfTunnel(ctx, tunnel.ANNode(), UplinkChooseID, localULTeid)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +341,11 @@ func BuildPDUSessionResourceModifyConfirmTransfer(
 // TS 38.413 8.2.5.2, 9.3.4.7: a split keeps the session's own tunnel in UL NG-U UP TNL
 // Information, and its tunnel to the secondary node is the Additional NG-U UP TNL Information.
 func BuildPDUSessionResourceModifyConfirmTransferOfASplit(ctx *SMContext, qfis map[uint8]bool) ([]byte, error) {
-	qosList, owner, err := modifyConfirmFlows(ctx.DCTunnel, qfis)
+	qosList, nodes, err := modifyConfirmFlows(ctx.DCTunnel, qfis)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := secondaryBearerUPF(nodes)
 	if err != nil {
 		return nil, err
 	}
@@ -369,31 +378,31 @@ func BuildPDUSessionResourceModifyConfirmTransferOfASplit(ctx *SMContext, qfis m
 
 // SplitUPFChoosesFTEID checks the split before sending its PFCP modifications.
 func SplitUPFChoosesFTEID(tunnel *UPTunnel, qfis map[uint8]bool) (bool, error) {
-	_, owner, err := modifyConfirmFlows(tunnel, qfis)
+	_, nodes, err := modifyConfirmFlows(tunnel, qfis)
+	if err != nil {
+		return false, err
+	}
+	owner, err := secondaryBearerUPF(nodes)
 	if err != nil {
 		return false, err
 	}
 	return owner.UPF.AllocatesFTEID(), nil
 }
 
-// TS 38.413 V17.15.0 §8.2.5.2 and §9.3.4.7: confirm only the flows
-// moved by this indication. SMF supports one endpoint for those flows on
-// the target bearer, so all selected paths must have the same access UPF.
+// modifyConfirmFlows gives the flows moved by an indication, the only ones that
+// it confirms (TS 38.413 V17.15.0 §8.2.5.2 and §9.3.4.7), and the access nodes
+// of their paths in tunnel.
 func modifyConfirmFlows(
 	tunnel *UPTunnel, qfis map[uint8]bool,
-) (*ngapie.QosFlowModifyConfirmList, *DataPathNode, error) {
-	var owner *DataPathNode
+) (*ngapie.QosFlowModifyConfirmList, []*DataPathNode, error) {
+	var nodes []*DataPathNode
 	confirmed := make(map[uint8]bool)
 	for _, path := range tunnel.DataPathPool {
 		qfi, ok := path.SplitQFI()
 		if !ok || !qfis[qfi] {
 			continue
 		}
-		node := path.FirstDPNode
-		if owner != nil && owner.GetNodeIP() != node.GetNodeIP() {
-			return nil, nil, fmt.Errorf("multiple access UPFs for one QoS flow transfer")
-		}
-		owner = node
+		nodes = append(nodes, path.FirstDPNode)
 		confirmed[qfi] = true
 	}
 	if len(confirmed) == 0 || len(confirmed) != len(qfis) {
@@ -405,7 +414,19 @@ func modifyConfirmFlows(
 			QosFlowIdentifier: &ngapie.QosFlowIdentifier{Value: int64(qfi)},
 		})
 	}
-	return qosList, owner, nil
+	return qosList, nodes, nil
+}
+
+// secondaryBearerUPF is the access UPF of the flows on the secondary bearer.
+// The confirmation advertises one UL endpoint for it, so nodes, those of all
+// its flows, must be at the same UPF.
+func secondaryBearerUPF(nodes []*DataPathNode) (*DataPathNode, error) {
+	for _, node := range nodes[1:] {
+		if node.GetNodeIP() != nodes[0].GetNodeIP() {
+			return nil, fmt.Errorf("multiple access UPFs for the QoS flows of the secondary bearer")
+		}
+	}
+	return nodes[0], nil
 }
 
 // upfEndOfTunnel is the UPF's end of tunnel, at its AN UPF, with the TEID

@@ -3,9 +3,11 @@ package processor
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -51,6 +53,8 @@ type upfRequest struct {
 	createFAR    []*ie.IE
 	updateFAR    []*ie.IE
 	endpoints    []*ie.IE
+	createURR    []*ie.IE
+	queryURR     []*ie.IE
 }
 
 func upfTEID(addr string, id uint8) uint32 {
@@ -118,6 +122,7 @@ func (c *choosingUPF) SendSessionModificationRequest(
 	ies := append(c.created(addr.IP.String(), upfRequest{
 		upf: addr.IP.String(), createPDR: request.CreatePDR, createFAR: request.CreateFAR, updateFAR: request.UpdateFAR,
 		endpoints: request.CreateTrafficEndpoint, removePDR: request.RemovePDR, remoteSEID: request.SEID(),
+		createURR: request.CreateURR, queryURR: request.QueryURR,
 	}), ie.NewCause(ie.CauseRequestAccepted))
 	return message.NewSessionModificationResponse(0, 0, localSEID, request.Sequence(), 0, ies...), nil
 }
@@ -981,6 +986,7 @@ func testSplitAccessUPF(t *testing.T, features []byte, n3Addresses map[string]st
 	}
 	remoteSEID := e.sm.PFCPContext[fteidTestPSA].RemoteSEID
 
+	var masterUL *ngapie.UPTransportLayerInformation
 	checkEndpoint := func(rec *httptest.ResponseRecorder, target string, split bool, installed *ie.FTEIDFields) {
 		t.Helper()
 		var rsp models.UpdateSmContextResponse200
@@ -990,6 +996,13 @@ func testSplitAccessUPF(t *testing.T, features []byte, n3Addresses map[string]st
 		require.Len(t, confirm.QosFlowModifyConfirmList.List, 1)
 		require.Equal(t, int64(2), confirm.QosFlowModifyConfirmList.List[0].QosFlowIdentifier.Value)
 		info := confirm.ULNGUUPTNLInformation
+		// TS 38.413 V17.15.0 §9.3.4.7: the end of the split leaves the master bearer, which also carries QFIs 1
+		// and 3, the endpoint that it has during the split.
+		if split {
+			masterUL = info
+		} else {
+			require.Equal(t, masterUL, info)
+		}
 		teid := e.sm.LocalULTeid
 		chooseID := smf_context.UplinkChooseID
 		if split {
@@ -1022,13 +1035,13 @@ func testSplitAccessUPF(t *testing.T, features []byte, n3Addresses map[string]st
 		require.Equal(t, teid, modIndTEID(t, info))
 	}
 
-	readInstalled := func(requests []upfRequest, id uint16) *ie.FTEIDFields {
+	readInstalled := func(requests []upfRequest, upfIP string, id uint16) *ie.FTEIDFields {
 		t.Helper()
 		if n3Addresses == nil {
 			return nil
 		}
 		for _, request := range requests {
-			if request.upf != fteidTestPSA {
+			if request.upf != upfIP {
 				continue
 			}
 			for _, pdr := range request.createPDR {
@@ -1043,10 +1056,10 @@ func testSplitAccessUPF(t *testing.T, features []byte, n3Addresses map[string]st
 				}
 			}
 		}
-		t.Fatalf("uplink PDR %d was not sent to %s", id, fteidTestPSA)
+		t.Fatalf("uplink PDR %d was not sent to %s", id, upfIP)
 		return nil
 	}
-	originalUL := readInstalled(upf.requests, mainPath.UpLinkTunnel.PDR.PDRID)
+	originalUL := readInstalled(upf.requests, fteidTestUPF, defaultNode.UpLinkTunnel.PDR.PDRID)
 	upf.requests = nil
 	ind := modIndSplitTransfer()
 	withAssociatedQFIs(ind.DLQosFlowPerTNLInformation, 1, 3)
@@ -1061,7 +1074,7 @@ func testSplitAccessUPF(t *testing.T, features []byte, n3Addresses map[string]st
 	splitPath := e.sm.DCPCCRules[flowRuleID].Datapath.FirstDPNode
 	require.Equal(t, fteidTestPSA, splitPath.GetNodeIP(), "the moved flow remains on its original UPF")
 	splitPDRs := []uint16{splitPath.UpLinkTunnel.PDR.PDRID, splitPath.DownLinkTunnel.PDR.PDRID}
-	checkEndpoint(rec, splitRequest.upf, true, readInstalled(upf.requests, splitPDRs[0]))
+	checkEndpoint(rec, splitRequest.upf, true, readInstalled(upf.requests, fteidTestPSA, splitPDRs[0]))
 	assertPDRIDs := func(expected []uint16, rules []*ie.IE) {
 		t.Helper()
 		ids := make([]uint16, 0, len(rules))
@@ -1084,7 +1097,7 @@ func testSplitAccessUPF(t *testing.T, features []byte, n3Addresses map[string]st
 	releaseRequest := upf.requests[0]
 	require.Equal(t, fteidTestPSA, releaseRequest.upf)
 	require.Equal(t, remoteSEID, releaseRequest.remoteSEID)
-	checkEndpoint(rec, releaseRequest.upf, false, originalUL)
+	checkEndpoint(rec, fteidTestUPF, false, originalUL)
 	assertPDRIDs([]uint16{mainDL}, releaseRequest.createPDR)
 	assertPDRIDs(splitPDRs, releaseRequest.removePDR)
 	assertMainRules()
@@ -1207,6 +1220,8 @@ func TestSplitRejectsTwoAccessUPFsOnSecondaryBearer(t *testing.T) {
 	require.Empty(t, upf.requests)
 }
 
+// The flows that return to the master bearer may be at different access UPFs: the confirmation advertises the
+// endpoint of the master bearer, whatever UPFs own the rules of those flows.
 func TestReleaseSplitWithDifferentAccessUPFsOnOneBearer(t *testing.T) {
 	e, upf := newFTEIDTestEnvWithAccessPaths(t, nil, false, true)
 	require.True(t, e.activate(t))
@@ -1221,7 +1236,206 @@ func TestReleaseSplitWithDifferentAccessUPFsOnOneBearer(t *testing.T) {
 	rec := e.sendModifyIndication(t, &ngapie.PDUSessionResourceModifyIndicationTransfer{
 		DLQosFlowPerTNLInformation: withAssociatedQFIs(modIndQosFlowPerTNL("10.100.0.5", 0x42, 2), 1, 2, 3),
 	})
-	e.requireModifyIndicationUnsuccessful(t, rec)
-	require.True(t, e.sm.NrdcIndicator)
-	require.Empty(t, upf.requests)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.False(t, e.sm.NrdcIndicator)
+	upfs := make([]string, 0, 2)
+	for _, request := range upf.requests {
+		upfs = append(upfs, request.upf)
+	}
+	require.ElementsMatch(t, []string{fteidTestUPF, fteidTestPSA}, upfs)
+
+	var rsp models.UpdateSmContextResponse200
+	require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
+	var confirm ngapie.PDUSessionResourceModifyConfirmTransfer
+	require.NoError(t, ngapie.UnmarshalBinary(rsp.BinaryDataN2SmInformation.Content, &confirm))
+	requireGTPTunnel(t, confirm.ULNGUUPTNLInformation, e.sm.LocalULTeid, fteidTestUPF)
+	require.Len(t, confirm.QosFlowModifyConfirmList.List, 2)
+}
+
+// updateSMContext sends an Update SM Context Request without N1 or N2 information.
+func (e *modIndTestEnv) updateSMContext(
+	t *testing.T, data *models.Smf_PDUSess_SmContextUpdateData,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+	e.p.HandlePDUSessionSMContextUpdate(c, models.UpdateSmContextRequestBody{JsonData: data}, e.sm.Ref)
+	return rec
+}
+
+// updatedFARs gives the FARs that the requests update, by UPF, and checks that each request is addressed to the
+// session of its UPF.
+func (e *modIndTestEnv) updatedFARs(t *testing.T, requests []upfRequest) map[string]map[uint32]*ie.IE {
+	t.Helper()
+	fars := make(map[string]map[uint32]*ie.IE)
+	for _, request := range requests {
+		require.Equal(t, e.sm.PFCPContext[request.upf].RemoteSEID, request.remoteSEID)
+		if fars[request.upf] == nil {
+			fars[request.upf] = make(map[uint32]*ie.IE)
+		}
+		for _, far := range request.updateFAR {
+			id, err := far.FARID()
+			require.NoError(t, err)
+			fars[request.upf][id] = far
+		}
+	}
+	return fars
+}
+
+func downlinkFARID(node *smf_context.DataPathNode) uint32 {
+	return node.DownLinkTunnel.PDR.FAR.FARID
+}
+
+func farIDs(fars map[uint32]*ie.IE) []uint32 {
+	return slices.Sorted(maps.Keys(fars))
+}
+
+// newSeparateAccessSession is an active session whose QFIs 1 and 3 are at fteidTestUPF and QFI 2 at fteidTestPSA.
+func newSeparateAccessSession(t *testing.T, features []byte) (*modIndTestEnv, *choosingUPF) {
+	t.Helper()
+	e, upf := newFTEIDTestEnvWithAccessPaths(t, features, false, true)
+	addMainQFI3(t, e)
+	require.True(t, e.activate(t))
+	e.sm.SetState(smf_context.Active)
+	upf.requests = nil
+	return e, upf
+}
+
+// startSplit moves QFI 2 to the secondary bearer.
+func (e *modIndTestEnv) startSplit(t *testing.T) {
+	t.Helper()
+	ind := modIndSplitTransfer()
+	withAssociatedQFIs(ind.DLQosFlowPerTNLInformation, 1, 3)
+	rec := e.sendModifyIndication(t, ind)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// A deactivation of the user plane has each access UPF buffer the downlink of its own flows: a UPF rejects a
+// modification that relates to a rule that it does not have (TS 29.244 V17.10.0 §6.3.3.3).
+func TestDeactivationBuffersAtEachAccessUPF(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		for _, features := range [][]byte{nil, {0x10, 0}} {
+			t.Run(fmt.Sprintf("split %v features %x", split, features), func(t *testing.T) {
+				e, upf := newSeparateAccessSession(t, features)
+				edge := e.sm.PCCRules["FteidPccRule-2"].Datapath.FirstDPNode
+				if split {
+					e.startSplit(t)
+					// The split removed the downlink rules of QFI 2 on the master bearer.
+					edge = e.sm.DCPCCRules["FteidPccRule-2"].Datapath.FirstDPNode
+					upf.requests = nil
+				}
+
+				rec := e.updateSMContext(t, &models.Smf_PDUSess_SmContextUpdateData{
+					UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
+				})
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Len(t, upf.requests, 2)
+				fars := e.updatedFARs(t, upf.requests)
+				require.ElementsMatch(t, []uint32{
+					downlinkFARID(e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode),
+					downlinkFARID(e.sm.PCCRules["FteidPccRule-3"].Datapath.FirstDPNode),
+				}, farIDs(fars[fteidTestUPF]))
+				require.Equal(t, []uint32{downlinkFARID(edge)}, farIDs(fars[fteidTestPSA]))
+				for _, updates := range fars {
+					for _, far := range updates {
+						require.True(t, far.HasBUFF())
+						require.True(t, far.HasNOCP())
+						require.False(t, far.HasFORW())
+					}
+				}
+			})
+		}
+	}
+}
+
+// The usage of each URR is queried at the UPF that has it, and no other UPF gets the URR.
+func TestDeactivationQueriesURRsAtTheirUPF(t *testing.T) {
+	e, upf := newSeparateAccessSession(t, nil)
+	want := make(map[string][]uint32)
+	for i, path := range []*smf_context.DataPath{
+		e.sm.Tunnel.DataPathPool.GetDefaultPath(), e.sm.PCCRules["FteidPccRule-2"].Datapath,
+	} {
+		node := path.FirstDPNode
+		urr, err := node.UPF.AddURR(uint32(50+i), smf_context.NewVolumeThreshold(1000))
+		require.NoError(t, err)
+		urr = e.sm.RegisterUrr(node.UPF.UUID(), urr)
+		e.sm.PDRAppendURRs(node.UPF.UUID(), node.UpLinkTunnel.PDR, []*smf_context.URR{urr})
+		e.sm.SetUrrState(node.UPF.UUID(), urr.URRID, smf_context.RULE_CREATE)
+		want[node.GetNodeIP()] = []uint32{urr.URRID}
+	}
+
+	rec := e.updateSMContext(t, &models.Smf_PDUSess_SmContextUpdateData{
+		UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
+		UeLocation: &models.UserLocation{NrLocation: &models.NrLocation{
+			Tai: &models.Tai{PlmnId: &models.PlmnId{Mcc: "208", Mnc: "93"}, Tac: "000001"},
+		}},
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	queried := make(map[string][]uint32)
+	for _, request := range upf.requests {
+		require.Empty(t, request.createURR, "UPF %s", request.upf)
+		for _, query := range request.queryURR {
+			id, err := query.URRID()
+			require.NoError(t, err)
+			if !slices.Contains(queried[request.upf], id) {
+				queried[request.upf] = append(queried[request.upf], id)
+			}
+		}
+	}
+	require.Equal(t, want, queried)
+}
+
+// The completion of an N2 handover moves the downlink of each flow on the master bearer to the target's tunnel at the
+// access UPF of the flow (TS 23.502 V17.15.0 §4.9.1.3.3), and removes the forwarding tunnel where it was created.
+func TestHandoverCompletionUpdatesEachAccessUPF(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split %v", split), func(t *testing.T) {
+			e, upf := newSeparateAccessSession(t, nil)
+			want := map[string][]uint32{fteidTestUPF: {
+				downlinkFARID(e.sm.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode),
+				downlinkFARID(e.sm.PCCRules["FteidPccRule-3"].Datapath.FirstDPNode),
+			}}
+			if split {
+				e.startSplit(t)
+			} else {
+				want[fteidTestPSA] = []uint32{downlinkFARID(e.sm.PCCRules["FteidPccRule-2"].Datapath.FirstDPNode)}
+			}
+			for _, ids := range want {
+				slices.Sort(ids)
+			}
+			rec := e.sendHandoverRequestAcknowledge(t)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			forwarding := e.sm.IndirectForwardingTunnel.FirstDPNode
+			forwardingPDR := forwarding.UpLinkTunnel.PDR.PDRID
+			upf.requests = nil
+
+			rec = e.updateSMContext(t, &models.Smf_PDUSess_SmContextUpdateData{
+				HoState: models.Smf_PDUSess_HoState_COMPLETED,
+			})
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			fars := e.updatedFARs(t, upf.requests)
+			got := make(map[string][]uint32)
+			for ip, updates := range fars {
+				got[ip] = farIDs(updates)
+				for _, far := range updates {
+					ohc := outerHeaderCreation(t, far)
+					require.NotNil(t, ohc)
+					require.Equal(t, "10.100.0.7", ohc.IPv4Address.String())
+					require.Equal(t, uint32(0x51), ohc.TEID)
+				}
+			}
+			require.Equal(t, want, got)
+			for _, request := range upf.requests {
+				if request.upf != forwarding.GetNodeIP() {
+					require.Empty(t, request.removePDR)
+					continue
+				}
+				require.Len(t, request.removePDR, 1)
+				id, err := request.removePDR[0].PDRID()
+				require.NoError(t, err)
+				require.Equal(t, forwardingPDR, id)
+			}
+		})
+	}
 }

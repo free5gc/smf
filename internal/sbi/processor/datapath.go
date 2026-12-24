@@ -1050,6 +1050,38 @@ func addQoSMobilityRules(rules map[string]*PFCPState, master, secondary *smf_con
 	}
 }
 
+// masterAccessNodes are the access nodes whose downlink rules forward to the
+// master bearer: those of the active paths, but for the flows moved to the
+// secondary bearer, whose downlink rules there the split removed.
+func masterAccessNodes(smContext *smf_context.SMContext) []*smf_context.DataPathNode {
+	var moved map[uint8]bool
+	if smContext.NrdcIndicator {
+		moved = smContext.DCTunnel.SplitQFIs()
+	}
+	var nodes []*smf_context.DataPathNode
+	for _, path := range smContext.Tunnel.DataPathPool {
+		if path.Activated && !path.CarriesSplitQFI(moved) {
+			nodes = append(nodes, path.FirstDPNode)
+		}
+	}
+	return nodes
+}
+
+// secondaryAccessNodes are the access nodes whose downlink rules forward to the
+// secondary bearer.
+func secondaryAccessNodes(smContext *smf_context.SMContext) []*smf_context.DataPathNode {
+	if !smContext.NrdcIndicator {
+		return nil
+	}
+	var nodes []*smf_context.DataPathNode
+	for _, path := range smContext.DCTunnel.DataPathPool {
+		if _, ok := path.SplitQFI(); ok {
+			nodes = append(nodes, path.FirstDPNode)
+		}
+	}
+	return nodes
+}
+
 func pfcpStateForNode(rules map[string]*PFCPState, node *smf_context.DataPathNode) *PFCPState {
 	ip := node.GetNodeIP()
 	state := rules[ip]
