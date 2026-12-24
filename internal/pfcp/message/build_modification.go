@@ -371,11 +371,14 @@ func newUpdateURRIE(urr *context.URR) (*ie.IE, error) {
 	if urr.MeasurementPeriod != 0 {
 		children = append(children, ie.NewMeasurementPeriod(urr.MeasurementPeriod))
 	}
-	if threshold := newVolumeThresholdIE(urr); threshold != nil {
+	if threshold := newVolumeThresholdIE(urr); threshold != nil && !urr.OmitThresholdUpdate {
 		children = append(children, threshold)
 	}
-	if quota := newVolumeQuotaIE(urr); quota != nil {
-		children = append(children, quota)
+	// Do not replenish previously consumed credit on a trigger-only update.
+	if !urr.OmitVolumeQuotaUpdate {
+		if quota := newVolumeQuotaIE(urr); quota != nil {
+			children = append(children, quota)
+		}
 	}
 	children = append(children, newMeasurementInformationIE(urr.MeasurementInformation))
 	if !urr.QuotaValidityTime.IsZero() {
