@@ -302,14 +302,17 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	return c.refreshULCLQoSBindings()
 }
 
-func (c *SMContext) ApplyDcPccRulesOnDcTunnel() error {
+// ApplyDcPccRulesOnDcTunnel installs only the indicated QFIs for RAN-initiated
+// mobility (TS 23.502 V17.15.0 §4.14.1). A nil selection preserves the resource
+// setup procedure, which uses its existing policy-based split.
+func (c *SMContext) ApplyDcPccRulesOnDcTunnel(qfis map[uint8]bool) error {
 	if c.DCTunnel == nil {
 		c.Log.Errorf("DCTunnel is nil")
 		return fmt.Errorf("DCTunnel is nil")
 	}
 
 	for id, pcc := range c.PCCRules {
-		if pcc == nil {
+		if pcc == nil || (qfis != nil && (pcc.Precedence == 255 || !qfis[pcc.QFI])) {
 			continue
 		}
 
@@ -414,10 +417,16 @@ func (c *SMContext) ApplyDcPccRulesOnDcTunnel() error {
 			}
 
 			if err2 := c.CreateDcPccRuleDataPathOnDcTunnel(pcc, tcData, qosData, chgData, nil); err2 != nil {
+				if qfis != nil {
+					return err2
+				}
 				c.Log.Errorf("CreateDcPccRuleDataPathOnDcTunnel (PDU Level) for PCCRule[%s] failed: %v", id, err2)
 				continue
 			}
 			if err3 := applyFlowInfoOrPFD(c, pcc); err3 != nil {
+				if qfis != nil {
+					return err3
+				}
 				c.Log.Errorf("applyFlowInfoOrPFD for PCCRule[%s] failed: %v", id, err3)
 				continue
 			}
@@ -456,10 +465,16 @@ func (c *SMContext) ApplyDcPccRulesOnDcTunnel() error {
 
 			// main difference between Pass 1 and Pass 2: whether pduChgDatas is passed in
 			if err2 := c.CreateDcPccRuleDataPathOnDcTunnel(pcc, tcData, qosData, chgData, pduChgDatas); err2 != nil {
+				if qfis != nil {
+					return err2
+				}
 				c.Log.Errorf("CreateDcPccRuleDataPathOnDcTunnel (Flow Level) for PCCRule[%s] failed: %v", id, err2)
 				continue
 			}
 			if err3 := applyFlowInfoOrPFD(c, pcc); err3 != nil {
+				if qfis != nil {
+					return err3
+				}
 				c.Log.Errorf("applyFlowInfoOrPFD for PCCRule[%s] failed: %v", id, err3)
 				continue
 			}

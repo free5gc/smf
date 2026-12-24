@@ -129,12 +129,16 @@ func TestGoldenBuildPDUSessionResourceModifyConfirmTransfer(t *testing.T) {
 		return tunnel
 	}
 
-	golden := []byte{0x00, 0x00, 0x40, 0x3e, 0xc0, 0xa8, 0xb3, 0x01, 0x00, 0x00, 0x01, 0x03}
+	golden := []byte{0x00, 0x00, 0x40, 0x3e, 0x7f, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x03}
 
-	got, err := BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), newConfirmTunnel(), 0x00000103)
+	got, err := BuildPDUSessionResourceModifyConfirmTransfer(
+		newGSMTestContext(), newConfirmTunnel(), 0x00000103, map[uint8]bool{2: true},
+	)
 	require.NoError(t, err)
 
-	got2, err := BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), newConfirmTunnel(), 0x00000103)
+	got2, err := BuildPDUSessionResourceModifyConfirmTransfer(
+		newGSMTestContext(), newConfirmTunnel(), 0x00000103, map[uint8]bool{2: true},
+	)
 	require.NoError(t, err)
 	require.Equal(t, got, got2)
 
@@ -147,7 +151,7 @@ func TestGoldenBuildPDUSessionResourceModifyConfirmTransfer(t *testing.T) {
 	gtpTunnel, ok := decoded.ULNGUUPTNLInformation.Choice.(*ngapie.GTPTunnel)
 	require.True(t, ok)
 	require.Equal(t, aper.OctetString{0x00, 0x00, 0x01, 0x03}, gtpTunnel.GTPTEID.Value)
-	require.Equal(t, []byte(net.ParseIP("192.168.179.1").To4()),
+	require.Equal(t, []byte(net.ParseIP("127.0.0.8").To4()),
 		gtpTunnel.TransportLayerAddress.Value.Bytes)
 }
 

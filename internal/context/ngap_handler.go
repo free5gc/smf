@@ -185,34 +185,72 @@ func HandlePDUSessionResourceModifyUnsuccessfulTransfer(b []byte, ctx *SMContext
 	return nil
 }
 
-func HandlePDUSessionResourceModifyIndicationTransfer(b []byte, ctx *SMContext) error {
-	resourceModifyIndicationTransfer := ngapie.PDUSessionResourceModifyIndicationTransfer{}
-
-	if err := ngapie.UnmarshalBinary(b, &resourceModifyIndicationTransfer); err != nil {
-		return err
+// HandlePDUSessionResourceModifyIndicationTransfer identifies the QFIs moving
+// between the master and secondary bearers (TS 23.502 V17.15.0 §4.14.1,
+// steps 1–5 and TS 38.413 V17.15.0 §8.2.5.2 and §9.3.4.6). Each bearer
+// endpoint applies to its own Associated QoS Flow List. This implementation
+// supports adding or removing one secondary bearer.
+func HandlePDUSessionResourceModifyIndicationTransfer(b []byte, ctx *SMContext) (map[uint8]bool, error) {
+	var transfer ngapie.PDUSessionResourceModifyIndicationTransfer
+	if err := ngapie.UnmarshalBinary(b, &transfer); err != nil {
+		return nil, err
 	}
 
-	var DCQosFlowPerTNLInformationItem ngapie.QosFlowPerTNLInformationItem
-	DCQosFlowPerTNLInformation := resourceModifyIndicationTransfer.AdditionalDLQosFlowPerTNLInformation
-	if DCQosFlowPerTNLInformation != nil && len(DCQosFlowPerTNLInformation.List) > 0 {
-		ctx.NrdcIndicator = true
-		DCQosFlowPerTNLInformationItem = DCQosFlowPerTNLInformation.List[0]
-	}
-
+	master := associatedQFIs(transfer.DLQosFlowPerTNLInformation)
+	additional := transfer.AdditionalDLQosFlowPerTNLInformation
 	if ctx.NrdcIndicator {
-		DCGTPTunnel := gtpTunnelFromUPTransport(
-			DCQosFlowPerTNLInformationItem.QosFlowPerTNLInformation.UPTransportLayerInformation)
-		if DCGTPTunnel == nil {
-			return errors.New(
-				"resourceModifyIndicationTransfer.AdditionalQosFlowPerTNLInformation." +
-					"QosFlowPerTNLInformation.UPTransportLayerInformation.Choice")
+		if additional != nil {
+			return nil, errors.New("modifying an existing secondary bearer is unsupported")
 		}
-		ctx.DCTunnel.UpdateANInformation(
-			DCGTPTunnel.TransportLayerAddress.Value.Bytes,
-			binary.BigEndian.Uint32(DCGTPTunnel.GTPTEID.Value))
+		moved := ctx.DCTunnel.SplitQFIs()
+		if len(moved) == 0 {
+			return nil, errors.New("no QoS flow to return from the secondary bearer")
+		}
+		for qfi := range moved {
+			if !master[qfi] {
+				return nil, fmt.Errorf("QFI %d on the secondary bearer is missing from the master bearer", qfi)
+			}
+		}
+		return moved, nil
 	}
 
-	return nil
+	if additional == nil || len(additional.List) != 1 {
+		return nil, errors.New("exactly one additional bearer is needed to start a split")
+	}
+	secondary := additional.List[0].QosFlowPerTNLInformation
+	moved := associatedQFIs(secondary)
+	for qfi := range moved {
+		if master[qfi] {
+			return nil, fmt.Errorf("QFI %d is associated with both bearers", qfi)
+		}
+	}
+	if len(moved) == 0 {
+		return nil, errors.New("no QoS flow requested for the secondary bearer")
+	}
+	active := ctx.Tunnel.SplitQFIs()
+	for qfi := range moved {
+		if !active[qfi] {
+			return nil, fmt.Errorf("QFI %d has no active non-default data path on the master bearer", qfi)
+		}
+	}
+	gtp := gtpTunnelFromUPTransport(secondary.UPTransportLayerInformation)
+	if gtp == nil {
+		return nil, errors.New("missing GTP tunnel for the secondary bearer")
+	}
+	ctx.DCTunnel.UpdateANInformation(gtp.TransportLayerAddress.Value.Bytes, binary.BigEndian.Uint32(gtp.GTPTEID.Value))
+	return moved, nil
+}
+
+func associatedQFIs(info *ngapie.QosFlowPerTNLInformation) map[uint8]bool {
+	qfis := make(map[uint8]bool)
+	if info != nil && info.AssociatedQosFlowList != nil {
+		for _, item := range info.AssociatedQosFlowList.List {
+			if item.QosFlowIdentifier != nil {
+				qfis[uint8(item.QosFlowIdentifier.Value)] = true
+			}
+		}
+	}
+	return qfis
 }
 
 func HandlePDUSessionResourceSetupUnsuccessfulTransfer(b []byte, ctx *SMContext) error {
