@@ -96,6 +96,13 @@ func (f *acceptTestPFCPClient) deletedSEIDs() []uint64 {
 
 func setupAcceptTest(t *testing.T, pfcpClient *acceptTestPFCPClient) *processor.Processor {
 	t.Helper()
+	p := setupCreateTest(t, pfcpClient)
+	initSMPoliciesPostStubPCF()
+	return p
+}
+
+func setupCreateTest(t *testing.T, pfcpClient *acceptTestPFCPClient) *processor.Processor {
+	t.Helper()
 	openapi.InterceptInnerHttp2Client(t, false)
 	gock.Flush()
 	t.Cleanup(gock.Flush)
@@ -119,7 +126,6 @@ func setupAcceptTest(t *testing.T, pfcpClient *acceptTestPFCPClient) *processor.
 	initDiscUDMStubNRF()
 	initDiscPCFStubNRF()
 	initGetSMDataStubUDM()
-	initSMPoliciesPostStubPCF()
 	initDiscAMFStubNRF()
 	return p
 }

@@ -295,7 +295,12 @@ func initGetSMDataStubUDM() {
 }
 
 func initSMPoliciesPostStubPCF() {
+	stubSMPolicyCreate(nil)
+}
+
+func stubSMPolicyCreate(rules map[string]*models.Pcf_SMPolCtrl_PccRule) {
 	smPolicyDecision := models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: rules,
 		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{
 			"SessRuleId-10": {
 				AuthSessAmbr: &models.Ambr{
@@ -519,7 +524,7 @@ func TestHandlePDUSessionSMContextCreate(t *testing.T) {
 							Detail: "N1 Message Error",
 							Cause:  "N1_SM_ERROR",
 						},
-						N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
+						N1SmMsg: &models.RefToBinaryData{ContentId: "GSM_NAS"},
 					},
 					BinaryDataN1SmMessage: &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buildPDUSessionEstablishmentReject(
 						10, 2, nasie.Cause5GSM_PDUSessTypeIpv4OnlyAllowed)},
@@ -874,4 +879,66 @@ func TestHandlePDUSessionSMContextCreate_TokenCtxFailureReleasesSMContext(t *tes
 	require.Eventually(t, func() bool {
 		return smf_context.GetSMContextById(supi, pduSID) == nil
 	}, time.Second, 10*time.Millisecond)
+}
+
+// TS 23.503 6.2.2.1 and TS 29.512 4.2.4.15: an initial PCC installation
+// failure leaves no active rule. Report it before terminating the association.
+func TestCreateSMContextRejectsPccRuleFailure(t *testing.T) {
+	const psi, pti = 10, 7
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			p := setupCreateTest(t, &acceptTestPFCPClient{})
+			stubSMPolicyCreate(map[string]*models.Pcf_SMPolCtrl_PccRule{
+				"missing-flow": {PccRuleId: "missing-flow"},
+			})
+			report := gock.New("http://127.0.0.7:8000" + factory.PcfSmpolicycontrolUriPrefix).
+				Post("/sm-policies/" + acceptTestSupi + "-10/update").
+				JSON(models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+					RuleReports: []models.Pcf_SMPolCtrl_RuleReport{{
+						PccRuleIds:  []string{"missing-flow"},
+						RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+						FailureCode: models.Pcf_SMPolCtrl_FailureCode_MISS_FLOW_INFO,
+					}},
+				}).Reply(status).JSON(struct{}{})
+			var sm *smf_context.SMContext
+			policyDelete := stubSMPolicyDelete().Map(func(r *http.Response) *http.Response {
+				require.True(t, report.Done(), "policy deleted before reporting the failed PCC rule")
+				sm = smf_context.GetSMContextById(acceptTestSupi, psi)
+				return r
+			})
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			plmn := &models.PlmnIdNid{Mcc: "208", Mnc: "93"}
+			p.HandlePDUSessionSMContextCreate(c, models.PostSmContextsRequestBody{
+				JsonData: &models.Smf_PDUSess_SmContextCreateData{
+					Supi: acceptTestSupi, PduSessionId: psi, Dnn: "internet",
+					SNssai: testConfig.Configuration.SNssaiInfo[0].SNssai,
+					Guami:  &models.Guami{PlmnId: plmn}, ServingNetwork: plmn,
+					AnType: models.AccessType_3_GPP_ACCESS,
+				},
+				BinaryDataN1SmMessage: &multipart.RelatedContent{
+					Content: buildPDUSessionEstablishmentRequest(psi, pti, nasie.PDUSessType_IPv4),
+				},
+			}, nil)
+
+			require.Equal(t, http.StatusGatewayTimeout, rec.Code)
+			require.Empty(t, rec.Header().Get("Location"))
+			var rsp models.PostSmContextsResponse504
+			require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
+			require.NotNil(t, rsp.JsonData)
+			require.NotNil(t, rsp.JsonData.Error)
+			require.Equal(t, "NETWORK_FAILURE", rsp.JsonData.Error.Cause)
+			require.NotNil(t, rsp.JsonData.N1SmMsg)
+			require.NotNil(t, rsp.BinaryDataN1SmMessage)
+			require.Equal(t, buildPDUSessionEstablishmentReject(psi, pti, nasie.Cause5GSM_NwFailure),
+				rsp.BinaryDataN1SmMessage.Content)
+			require.Equal(t, rsp.BinaryDataN1SmMessage.ContentID, rsp.JsonData.N1SmMsg.ContentId)
+			require.True(t, policyDelete.Done())
+			require.NotNil(t, sm)
+			waitForSMContextRelease(t, sm)
+			require.Empty(t, sm.Tunnel.DataPathPool)
+			require.Empty(t, sm.PFCPContext)
+		})
+	}
 }
