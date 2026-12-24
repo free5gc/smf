@@ -5,8 +5,12 @@ import (
 	"net"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
+
+	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/pkg/factory"
 )
 
 func TestSessionReportRequestFromUPFWithoutAssociation(t *testing.T) {
@@ -44,4 +48,42 @@ func TestSessionReportRequestFromUPFWithoutAssociation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestN1N2FailureNotificationURIIdentifiesSMContext(t *testing.T) {
+	self := smf_context.GetSelf()
+	oldScheme, oldAddress, oldPort := self.URIScheme, self.RegisterIPv4, self.SBIPort
+	t.Cleanup(func() {
+		self.URIScheme, self.RegisterIPv4, self.SBIPort = oldScheme, oldAddress, oldPort
+	})
+	self.URIScheme = "http"
+	self.RegisterIPv4 = "127.0.0.2"
+	self.SBIPort = 8000
+
+	smContext := &smf_context.SMContext{Ref: "urn:uuid:session-ref"}
+	require.Equal(t,
+		"http://127.0.0.2:8000"+factory.SmfCallbackUriPrefix+
+			"/n1n2-failures/urn:uuid:session-ref",
+		n1N2FailureNotificationURI(smContext),
+	)
+}
+
+func TestN1N2TransferRetiredOnSuccessfulSetup(t *testing.T) {
+	const uri = "http://amf.example/n1-n2-messages/1"
+	sm := &smf_context.SMContext{Tunnel: &smf_context.UPTunnel{}}
+	sm.SetPendingN1N2URI(uri)
+	transfer := releasedTestSetupResponse(t).BinaryDataN2SmInformation.Content
+	require.NoError(t, smf_context.HandlePDUSessionResourceSetupResponseTransfer(transfer, sm))
+	require.False(t, sm.ConsumeN1N2Failure(uri), "ignore a late failure after successful activation")
+}
+
+func TestConcurrentN1N2FailuresMatchOnce(t *testing.T) {
+	const uri = "http://amf.example/n1-n2-messages/1"
+	sm := &smf_context.SMContext{}
+	sm.SetPendingN1N2URI(uri)
+	matches := make(chan bool, 2)
+	for range 2 {
+		go func() { matches <- sm.ConsumeN1N2Failure(uri) }()
+	}
+	require.NotEqual(t, <-matches, <-matches, "only one notification may consume the pending transfer")
 }

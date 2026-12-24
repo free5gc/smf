@@ -21,6 +21,7 @@ import (
 	"github.com/free5gc/smf/internal/sbi/processor"
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
+	"github.com/free5gc/util/metrics/sbi"
 )
 
 type notificationTestApp struct {
@@ -91,6 +92,14 @@ func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
 		{"AMF event", "/amf-events/" + session.Ref, &models.Amf_EvtExpos_AmfEventNotification{
 			NotifyCorrelationId: session.Ref,
 		}, http.StatusNoContent},
+		{
+			"N1N2 transfer failure", "/n1n2-failures/" + session.Ref,
+			&models.Amf_Comm_N1N2MsgTxfrFailureNotification{
+				Cause:          models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING,
+				N1n2MsgDataUri: "http://amf.example/namf-comm/v1/ue-contexts/ue/n1-n2-messages/1",
+			},
+			http.StatusNoContent,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body, err := json.Marshal(tt.body)
@@ -107,6 +116,108 @@ func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestN1N2TransferFailureNotification(t *testing.T) {
+	self := enableNotificationTestOAuth(t)
+	previousTEIDs := smf_context.TeidGenerator
+	smf_context.TeidGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
+	t.Cleanup(func() { smf_context.TeidGenerator = previousTEIDs })
+	session := smf_context.NewSMContext("imsi-208930000001276", 1)
+	require.NotNil(t, session)
+	t.Cleanup(func() {
+		if smf_context.GetSMContextByRef(session.Ref) != nil {
+			smf_context.RemoveSMContext(session.Ref)
+		}
+	})
+
+	router := gin.New()
+	var metric any
+	router.Use(func(c *gin.Context) {
+		c.Next()
+		metric, _ = c.Get(sbi.IN_PB_DETAILS_CTX_STR)
+	})
+	mountCallbackRoutes(router, &Server{ServerSmf: &notificationTestApp{processor: &processor.Processor{}}}, self)
+
+	const location = "http://amf.example/namf-comm/v1/ue-contexts/ue/n1-n2-messages/1"
+	const valid = `{"cause":"UE_NOT_RESPONDING","n1n2MsgDataUri":"` + location + `"}`
+	for _, tc := range []struct {
+		name, contentType, body string
+		status                  int
+		cause                   string
+		invalidParams           []models.InvalidParam
+	}{
+		{"unsupported media", "text/plain", valid, 415, "UNSUPPORTED_MEDIA_TYPE", nil},
+		{"missing media", "", valid, 415, "UNSUPPORTED_MEDIA_TYPE", nil},
+		{"malformed JSON", APPLICATION_JSON, `{"cause":`, 400, "INVALID_MSG_FORMAT", nil},
+		{"null body", APPLICATION_JSON, "null", 400, "INVALID_MSG_FORMAT", nil},
+		{"wrong type", APPLICATION_JSON, `{"cause":1}`, 400, "INVALID_MSG_FORMAT", nil},
+		{
+			"missing cause", APPLICATION_JSON, `{"n1n2MsgDataUri":"http://amf.example/1"}`, 400,
+			"MANDATORY_IE_MISSING",
+			[]models.InvalidParam{{Param: "/cause"}},
+		},
+		{
+			"missing URI", APPLICATION_JSON, `{"cause":"UE_NOT_RESPONDING"}`, 400,
+			"MANDATORY_IE_MISSING",
+			[]models.InvalidParam{{Param: "/n1n2MsgDataUri"}},
+		},
+		{
+			"both missing", APPLICATION_JSON, "{}", 400,
+			"MANDATORY_IE_MISSING",
+			[]models.InvalidParam{{Param: "/cause"}, {Param: "/n1n2MsgDataUri"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+				factory.SmfCallbackUriPrefix+"/n1n2-failures/"+session.Ref, bytes.NewBufferString(tc.body))
+			req.Header.Set("Content-Type", tc.contentType)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, "application/problem+json", rec.Header().Get("Content-Type"))
+			var problem models.ProblemDetails
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &problem))
+			require.Equal(t, int32(tc.status), problem.Status)
+			require.Equal(t, tc.cause, problem.Cause)
+			require.Equal(t, tc.invalidParams, problem.InvalidParams)
+			require.Equal(t, tc.cause, metric)
+		})
+	}
+
+	post := func(t *testing.T) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+			factory.SmfCallbackUriPrefix+"/n1n2-failures/"+session.Ref, bytes.NewBufferString(valid))
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusNoContent, rec.Code)
+		require.Empty(t, rec.Body.Bytes())
+		require.Nil(t, metric)
+	}
+	t.Run("matching notification consumes the transfer", func(t *testing.T) {
+		session.SetPendingN1N2URI(location)
+		post(t)
+		require.False(t, session.ConsumeN1N2Failure(location))
+		post(t) // Duplicate remains idempotent.
+	})
+	t.Run("stale notification preserves newer transfer", func(t *testing.T) {
+		const newer = "http://amf.example/namf-comm/v1/ue-contexts/ue/n1-n2-messages/2"
+		session.SetPendingN1N2URI(location)
+		session.SetPendingN1N2URI(newer)
+		post(t)
+		require.True(t, session.ConsumeN1N2Failure(newer))
+	})
+	t.Run("different UE with same message ID", func(t *testing.T) {
+		const other = "http://amf.example/namf-comm/v1/ue-contexts/other/n1-n2-messages/1"
+		session.SetPendingN1N2URI(other)
+		post(t)
+		require.True(t, session.ConsumeN1N2Failure(other))
+	})
+	smf_context.RemoveSMContext(session.Ref)
+	require.Nil(t, smf_context.GetSMContextByRef(session.Ref))
+	t.Run("released context", post)
 }
 
 func TestServiceRequestsStillRequireOAuthToken(t *testing.T) {

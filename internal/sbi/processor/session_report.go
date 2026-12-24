@@ -3,6 +3,7 @@ package processor
 import (
 	"fmt"
 	"net"
+	"net/url"
 
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -11,6 +12,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/pkg/factory"
 )
 
 // HandleSessionReportRequest executes the SMF procedure for one already parsed
@@ -125,12 +127,8 @@ func (p *Processor) notifyAMFOfDownlinkData(smContext *smf_context.SMContext) er
 			Content:   n2SM,
 		},
 		JsonData: &models.Amf_Comm_N1N2MessageTransferReqData{
-			PduSessionId: smContext.PDUSessionID,
-			N1n2FailureTxfNotifURI: fmt.Sprintf("%s://%s:%d",
-				smf_context.GetSelf().URIScheme,
-				smf_context.GetSelf().RegisterIPv4,
-				smf_context.GetSelf().SBIPort,
-			),
+			PduSessionId:           smContext.PDUSessionID,
+			N1n2FailureTxfNotifURI: n1N2FailureNotificationURI(smContext),
 			N2InfoContainer: &models.Amf_Comm_N2InfoContainer{
 				N2InformationClass: models.Amf_Comm_N2InformationClass_SM,
 				SmInfo: &models.Amf_Comm_N2SmInformation{
@@ -153,7 +151,7 @@ func (p *Processor) notifyAMFOfDownlinkData(smContext *smf_context.SMContext) er
 	if err != nil {
 		return fmt.Errorf("get NAMF_COMM token context: %w", err)
 	}
-	response, err := p.Consumer().N1N2MessageTransfer(
+	response, location, err := p.Consumer().N1N2MessageTransferWithLocation(
 		ctx, smContext.Supi, request, smContext.CommunicationClientApiPrefix,
 	)
 	if err != nil {
@@ -163,11 +161,28 @@ func (p *Processor) notifyAMFOfDownlinkData(smContext *smf_context.SMContext) er
 		return fmt.Errorf("N1N2 Message Transfer returned no response")
 	}
 
+	// Only a 202 response supplies a Location. A synchronous transfer or a
+	// missing Location must not leave an earlier transfer eligible to match.
+	smContext.SetPendingN1N2URI(location)
 	switch response.Cause {
 	case models.Amf_Comm_N1N2MessageTransferCause_ATTEMPTING_TO_REACH_UE:
+		if location == "" {
+			logger.PfcpLog.Warn("AMF omitted Location for pending N1N2 transfer")
+		}
 		logger.PfcpLog.Infof("AMF is attempting to reach the UE")
 	case models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING:
 		logger.PfcpLog.Warn("UE is not responding to AMF paging")
 	}
 	return nil
+}
+
+func n1N2FailureNotificationURI(smContext *smf_context.SMContext) string {
+	self := smf_context.GetSelf()
+	return fmt.Sprintf("%s://%s:%d%s/n1n2-failures/%s",
+		self.URIScheme,
+		self.RegisterIPv4,
+		self.SBIPort,
+		factory.SmfCallbackUriPrefix,
+		url.PathEscape(smContext.Ref),
+	)
 }

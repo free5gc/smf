@@ -50,9 +50,11 @@ func TestDownlinkNotificationBindsAMFInstance(t *testing.T) {
 	t.Cleanup(nrf.Close)
 
 	transferTokens := make(chan string, 1)
+	const location = "https://amf.example/namf-comm/v1/ue-contexts/imsi-208930000000001/n1-n2-messages/7"
 	amf := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		transferTokens <- r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Location", location)
 		w.WriteHeader(http.StatusAccepted)
 		_, err := w.Write([]byte(`{"cause":"ATTEMPTING_TO_REACH_UE"}`))
 		if err != nil {
@@ -95,6 +97,8 @@ func TestDownlinkNotificationBindsAMFInstance(t *testing.T) {
 	p, err := NewProcessor(application)
 	require.NoError(t, err)
 	require.NoError(t, p.notifyAMFOfDownlinkData(smContext))
+	require.True(t, smContext.ConsumeN1N2Failure(location), "retain the AMF's 202 Location for correlation")
+	require.False(t, smContext.ConsumeN1N2Failure(location), "ignore duplicate notifications")
 
 	select {
 	case request := <-tokenRequests:

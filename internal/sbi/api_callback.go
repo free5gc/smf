@@ -1,6 +1,7 @@
 package sbi
 
 import (
+	"mime"
 	"net/http"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/util/metrics/sbi"
 )
 
 func (s *Server) getCallbackRoutes() []Route {
@@ -38,6 +40,14 @@ func (s *Server) getCallbackRoutes() []Route {
 			IsNotification: true,
 		},
 		{
+			Name:    "N1N2TransferFailureNotification",
+			Method:  http.MethodPost,
+			Pattern: "/n1n2-failures/:smContextRef",
+			APIFunc: s.HTTPN1N2TransferFailureNotification,
+			// TS 29.518 6.1.5.6: Namf_Communication N1N2 transfer failure Notify.
+			IsNotification: true,
+		},
+		{
 			Name:    "ChargingNotification",
 			Method:  http.MethodPost,
 			Pattern: "/:notifyUri",
@@ -46,6 +56,43 @@ func (s *Server) getCallbackRoutes() []Route {
 			IsNotification: true,
 		},
 	}
+}
+
+func (s *Server) HTTPN1N2TransferFailureNotification(c *gin.Context) {
+	mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	if err != nil || mediaType != APPLICATION_JSON {
+		writeN1N2Problem(c, http.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json")
+		return
+	}
+
+	var notification *models.Amf_Comm_N1N2MsgTxfrFailureNotification
+	body, err := c.GetRawData()
+	if err != nil || openapi.Deserialize(&notification, body, mediaType) != nil || notification == nil {
+		writeN1N2Problem(c, http.StatusBadRequest, "INVALID_MSG_FORMAT", "Expected a JSON notification object")
+		return
+	}
+	// TS 29.500 Table 5.2.7.2-1, note 1: identify each missing IE.
+	var missing []models.InvalidParam
+	if notification.Cause == "" {
+		missing = append(missing, models.InvalidParam{Param: "/cause"})
+	}
+	if notification.N1n2MsgDataUri == "" {
+		missing = append(missing, models.InvalidParam{Param: "/n1n2MsgDataUri"})
+	}
+	if len(missing) > 0 {
+		writeN1N2Problem(c, http.StatusBadRequest, "MANDATORY_IE_MISSING", "Missing required notification fields", missing...)
+		return
+	}
+
+	s.Processor().HandleN1N2TransferFailureNotification(c, c.Param("smContextRef"), *notification)
+}
+
+func writeN1N2Problem(c *gin.Context, status int, cause, detail string, invalidParams ...models.InvalidParam) {
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, cause)
+	c.Header("Content-Type", "application/problem+json")
+	c.JSON(status, models.ProblemDetails{
+		Status: int32(status), Cause: cause, Detail: detail, InvalidParams: invalidParams,
+	})
 }
 
 // SubscriptionsPost -
