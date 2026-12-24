@@ -1168,7 +1168,7 @@ func TestAssociationReleaseDeadlineIncludesInFlightSessionWork(t *testing.T) {
 		NodeID: nodeID, LocalSEID: 901, RemoteSEID: 902,
 	}
 
-	_, finishSessionWork, err := upf.BeginSessionWork()
+	_, _, finishSessionWork, err := upf.BeginSessionWork()
 	if err != nil {
 		t.Fatalf("BeginSessionWork() error: %v", err)
 	}

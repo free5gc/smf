@@ -338,59 +338,64 @@ func (upf *UPF) AssociationDone() <-chan struct{} {
 // AssociationContext returns the lifecycle context for the current
 // association. Node and Session transactions should derive cancellation from
 // this context so heartbeat loss, Association Release, or SMF shutdown aborts
-// them together.
-func (upf *UPF) AssociationContext() (context.Context, error) {
+// them together. The generation is read with the context, so work that cancels
+// its association by that generation never cancels a replacement.
+func (upf *UPF) AssociationContext() (context.Context, uint64, error) {
 	upf.associationMu.RLock()
 	state := upf.associationState
 	associationContext := upf.associationContext
+	generation := upf.associationGeneration
 	upf.associationMu.RUnlock()
 
 	if state != AssociationEstablished && state != AssociationReleasing {
-		return nil, fmt.Errorf("UPF[%s] not associated with SMF",
+		return nil, 0, fmt.Errorf("UPF[%s] not associated with SMF",
 			upf.NodeID.ResolveNodeIdToIp().String())
 	}
 	if associationContext == nil {
-		return nil, fmt.Errorf("UPF[%s] has no association context",
+		return nil, 0, fmt.Errorf("UPF[%s] has no association context",
 			upf.NodeID.ResolveNodeIdToIp().String())
 	}
 	if err := associationContext.Err(); err != nil {
-		return nil, fmt.Errorf("UPF[%s] association context is canceled: %w",
+		return nil, 0, fmt.Errorf("UPF[%s] association context is canceled: %w",
 			upf.NodeID.ResolveNodeIdToIp().String(), err)
 	}
-	return associationContext, nil
+	return associationContext, generation, nil
 }
 
 // BeginSessionWork reserves the UPF for one PFCP Session Establishment or
-// Modification and returns the context of the association being used. The
-// finish function must be called on every exit path.
-func (upf *UPF) BeginSessionWork() (context.Context, func(), error) {
+// Modification and returns the context and generation of the association being
+// used. The finish function must be called on every exit path.
+func (upf *UPF) BeginSessionWork() (context.Context, uint64, func(), error) {
 	upf.sessionWorkGate.RLock()
-	associationContext, err := upf.AssociationContext()
+	associationContext, generation, err := upf.AssociationContext()
 	if err != nil {
 		upf.sessionWorkGate.RUnlock()
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	if err = upf.IsAvailable(); err != nil {
 		upf.sessionWorkGate.RUnlock()
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
-	return associationContext, upf.sessionWorkGate.RUnlock, nil
+	return associationContext, generation, upf.sessionWorkGate.RUnlock, nil
 }
 
 // BeginAssociationRelease changes Established to Releasing, preventing new
 // session work from passing its availability check, and then waits until all
 // Establishment/Modification work that already holds a read lock has finished.
-func (upf *UPF) BeginAssociationRelease() bool {
+// It returns the generation being released, so that the release never ends a
+// replacement association.
+func (upf *UPF) BeginAssociationRelease() (uint64, bool) {
 	upf.associationMu.Lock()
 	if upf.associationState != AssociationEstablished {
 		upf.associationMu.Unlock()
-		return false
+		return 0, false
 	}
 	upf.associationState = AssociationReleasing
+	generation := upf.associationGeneration
 	upf.associationMu.Unlock()
 
 	upf.waitForSessionWorkToFinish()
-	return true
+	return generation, true
 }
 
 // waitForSessionWorkToFinish is an RWMutex barrier. Acquiring the write lock

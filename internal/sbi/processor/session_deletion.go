@@ -34,7 +34,7 @@ func (p *Processor) requestSessionDeletion(
 		return nil, fmt.Errorf("go-pfcp Session Deletion client is not configured")
 	}
 	peer := &net.UDPAddr{IP: upf.NodeID.ResolveNodeIdToIp(), Port: pfcpPeerPort}
-	associationContext, err := upf.AssociationContext()
+	associationContext, generation, err := upf.AssociationContext()
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,14 @@ func (p *Processor) requestSessionDeletion(
 	defer cancel()
 	stop := context.AfterFunc(associationContext, cancel)
 	defer stop()
-	return sendSessionDeletion(ctx, client, peer, localSEID, remoteSEID, pfcpDeletionRetryDelay)
+	response, err := sendSessionDeletion(ctx, client, peer, localSEID, remoteSEID, pfcpDeletionRetryDelay)
+	if err != nil {
+		return nil, err
+	}
+	if cause, causeErr := response.Cause.Cause(); causeErr == nil {
+		cancelAssociationIfLost(upf, generation, cause)
+	}
+	return response, nil
 }
 
 func sendSessionDeletion(
@@ -70,7 +77,10 @@ func sendSessionDeletion(
 			}
 			// TS 29.244 V17.10.0, 6.3.4.3: Cause 65 confirms this session
 			// is absent and completes idempotent deletion after a lost response.
-			if cause == ie.CauseRequestAccepted || cause == ie.CauseSessionContextNotFound {
+			// Cause 72 confirms it too: a UPF without the PFCP association
+			// holds no session of this SMF.
+			if cause == ie.CauseRequestAccepted || cause == ie.CauseSessionContextNotFound ||
+				cause == ie.CauseNoEstablishedPFCPAssociation {
 				return response, nil
 			}
 			err = pfcpSessionDeletionRejection(cause)

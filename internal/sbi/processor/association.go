@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 
 	nasie "github.com/free5gc/nas/ie"
@@ -277,6 +278,17 @@ func acceptHeartbeatRecoveryTime(
 	}
 	upf.CancelAssociationIfGeneration(associationGeneration)
 	return fmt.Errorf("received PFCP Heartbeat Response RecoveryTimeStamp has been updated")
+}
+
+// cancelAssociationIfLost cancels the association generation that carried a
+// request answered with Cause 72: the UPF no longer holds the association,
+// after a restart for example (TS 29.244 5.8.3). The lifecycle owner then
+// releases the PDU sessions on that UPF and sets the association up again,
+// whether Heartbeat is enabled or not.
+func cancelAssociationIfLost(upf *smf_context.UPF, generation uint64, cause uint8) {
+	if cause == ie.CauseNoEstablishedPFCPAssociation && upf.CancelAssociationIfGeneration(generation) {
+		logger.MainLog.Warnf("UPF%s has no PFCP association with this SMF, setting it up again", formatUPF(upf))
+	}
 }
 
 func cancelUPFAssociation(upf *smf_context.UPF) {

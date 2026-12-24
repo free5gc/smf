@@ -347,8 +347,13 @@ func TestUPFAssociationStateLifecycle(t *testing.T) {
 		t.Fatalf("established UPF reported not associated: %v", err)
 	}
 
-	if !upf.BeginAssociationRelease() {
+	_, establishedGeneration := upf.AssociationStateAndGeneration()
+	releasedGeneration, ok := upf.BeginAssociationRelease()
+	if !ok {
 		t.Fatal("BeginAssociationRelease() was rejected")
+	}
+	if releasedGeneration != establishedGeneration {
+		t.Fatalf("BeginAssociationRelease() generation = %d, want %d", releasedGeneration, establishedGeneration)
 	}
 	if got := upf.AssociationState(); got != smf_context.AssociationReleasing {
 		t.Fatalf("state during release = %s, want releasing", got)
@@ -359,7 +364,7 @@ func TestUPFAssociationStateLifecycle(t *testing.T) {
 	if err := upf.IsAvailable(); err == nil {
 		t.Fatal("releasing UPF remained available for new session work")
 	}
-	if upf.BeginAssociationRelease() {
+	if _, ok = upf.BeginAssociationRelease(); ok {
 		t.Fatal("concurrent BeginAssociationRelease() was accepted")
 	}
 
@@ -384,17 +389,21 @@ func TestUPFAssociationReleaseWaitsForInFlightSessionWork(t *testing.T) {
 	upf.EstablishAssociation(context.Background())
 	t.Cleanup(upf.CancelAssociation)
 
-	associationContext, finishSessionWork, err := upf.BeginSessionWork()
+	associationContext, generation, finishSessionWork, err := upf.BeginSessionWork()
 	if err != nil {
 		t.Fatalf("begin session work: %v", err)
 	}
 	if associationContext == nil {
 		t.Fatal("BeginSessionWork returned a nil association context")
 	}
+	if _, current := upf.AssociationStateAndGeneration(); generation != current {
+		t.Fatalf("BeginSessionWork() generation = %d, want %d", generation, current)
+	}
 
 	associationReleaseStarted := make(chan bool, 1)
 	go func() {
-		associationReleaseStarted <- upf.BeginAssociationRelease()
+		_, started := upf.BeginAssociationRelease()
+		associationReleaseStarted <- started
 	}()
 
 	select {
@@ -419,7 +428,7 @@ func TestUPFAssociationReleaseWaitsForInFlightSessionWork(t *testing.T) {
 		t.Fatal("Association Release did not start after in-flight session work finished")
 	}
 
-	if _, _, err = upf.BeginSessionWork(); err == nil {
+	if _, _, _, err = upf.BeginSessionWork(); err == nil {
 		t.Fatal("new session work was accepted while Association Release was in progress")
 	}
 
@@ -428,7 +437,7 @@ func TestUPFAssociationReleaseWaitsForInFlightSessionWork(t *testing.T) {
 		t.Fatal("Association Setup after release was rejected")
 	}
 	upf.EstablishAssociation(context.Background())
-	associationContext, finishSessionWork, err = upf.BeginSessionWork()
+	associationContext, _, finishSessionWork, err = upf.BeginSessionWork()
 	if err != nil {
 		t.Fatalf("session work was not restored after Association Release ended: %v", err)
 	}
