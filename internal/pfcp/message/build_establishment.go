@@ -582,12 +582,27 @@ func newVolumeThresholdIE(urr *context.URR) *ie.IE {
 }
 
 func newVolumeQuotaIE(urr *context.URR) *ie.IE {
-	// TS 29.244 V17.10.0 clause 5.2.2.2.1: a zero quota can gate
-	// forwarding even when exhaustion reporting is disabled.
-	if urr.VolumeQuota == 0 && !urr.VolumeQuotaPresent && !urr.ReportingTrigger.HasVOLQU() {
-		return nil
+	// TS 29.244 clause 8.2.50 allows any non-empty combination of limits.
+	// The CHF model uses uint64 for optional volumes, so zero is also
+	// the value of an omitted field.
+	var flags uint8
+	if urr.VolumeQuota != 0 {
+		flags |= 0x01 // TOVOL
 	}
-	return ie.NewVolumeQuota(0x01, urr.VolumeQuota, 0, 0)
+	if urr.UplinkVolumeQuota != 0 {
+		flags |= 0x02 // ULVOL
+	}
+	if urr.DownlinkVolumeQuota != 0 {
+		flags |= 0x04 // DLVOL
+	}
+	if flags == 0 {
+		if !urr.VolumeQuotaPresent && !urr.ReportingTrigger.HasVOLQU() {
+			return nil
+		}
+		// Clause 5.2.2.2.1: keep enforcing an exhausted grant even without VOLQU.
+		flags = 0x01
+	}
+	return ie.NewVolumeQuota(flags, urr.VolumeQuota, urr.UplinkVolumeQuota, urr.DownlinkVolumeQuota)
 }
 
 func newNodeIDIE(nodeID pfcptype.NodeID) (*ie.IE, error) {

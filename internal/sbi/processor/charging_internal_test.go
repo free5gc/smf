@@ -144,6 +144,7 @@ func TestChargingRenewalAppliesTriggerSettingsFromCHF(t *testing.T) {
 			if tc.initialWithoutTime {
 				info.ValidityTime = 0
 			}
+			info.GrantedUnit.UplinkVolume = 80
 			info.VolumeQuotaThreshold = 20
 			info.Triggers = append(info.Triggers, models.Chf_ConvCharging_Trigger{
 				TriggerType: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
@@ -161,7 +162,7 @@ func TestChargingRenewalAppliesTriggerSettingsFromCHF(t *testing.T) {
 				// Write the JSON explicitly so an empty array survives the model's omitempty tag.
 				w.Header().Set("Content-Type", "application/json")
 				_, err := fmt.Fprintf(w, `{"invocationSequenceNumber":%d,"multipleUnitInformation":[`+
-					`{"ratingGroup":10,"uPFID":%q,"grantedUnit":{"totalVolume":200},`+
+					`{"ratingGroup":10,"uPFID":%q,"grantedUnit":{"totalVolume":200,"downlinkVolume":150},`+
 					`"validityTime":120,"volumeQuotaThreshold":25%s}]}`,
 					request.InvocationSequenceNumber, upf.UUID(), tc.triggersJSON)
 				require.NoError(t, err)
@@ -190,6 +191,9 @@ func TestChargingRenewalAppliesTriggerSettingsFromCHF(t *testing.T) {
 			require.Equal(t, !tc.initialWithoutTime, updates[0].HasQUVTI())
 			require.True(t, updates[0].HasVOLTH())
 			require.True(t, updates[0].HasVOLQU())
+			initial, err := updates[0].VolumeQuota()
+			require.NoError(t, err)
+			require.Equal(t, &ie.VolumeQuotaFields{Flags: 0x03, TotalVolume: 100, UplinkVolume: 80}, initial)
 			update := updates[1]
 			assert.Equal(t, tc.wantValidity > 0, update.HasQUVTI())
 			assert.Equal(t, tc.wantVolume, update.HasVOLTH())
@@ -204,7 +208,8 @@ func TestChargingRenewalAppliesTriggerSettingsFromCHF(t *testing.T) {
 			threshold, thresholdErr := update.VolumeThreshold()
 			quota, quotaErr := update.VolumeQuota()
 			require.NoError(t, quotaErr)
-			assert.Equal(t, uint64(200), quota.TotalVolume, "refresh forwarding quota independently of reporting")
+			assert.Equal(t, &ie.VolumeQuotaFields{Flags: 0x05, TotalVolume: 200, DownlinkVolume: 150},
+				quota, "refresh forwarding quota independently of reporting")
 			if tc.wantVolume {
 				require.NoError(t, thresholdErr)
 				assert.Equal(t, uint64(175), threshold.TotalVolume)
@@ -250,6 +255,57 @@ func TestChargingRenewalKeepsTimersUntilCHFReplacesTriggers(t *testing.T) {
 	p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
 	assert.Nil(t, charging.VolumeLimitExpiryTimer)
 	assert.Nil(t, charging.EventLimitExpiryTimer)
+}
+
+func TestChargingDirectionalVolumeQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		grant *models.Chf_ConvCharging_GrantedUnit
+		flags uint8
+	}{
+		{"directional only", &models.Chf_ConvCharging_GrantedUnit{UplinkVolume: 9000, DownlinkVolume: 1000}, 0x06},
+		{"total only", &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 5000}, 0x01},
+		{"uplink only", &models.Chf_ConvCharging_GrantedUnit{UplinkVolume: 1 << 40}, 0x02},
+		{"downlink only", &models.Chf_ConvCharging_GrantedUnit{DownlinkVolume: 800}, 0x04},
+		{"total and uplink", &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 5000, UplinkVolume: 4000}, 0x03},
+		{"combined", &models.Chf_ConvCharging_GrantedUnit{
+			TotalVolume: 5000, UplinkVolume: 4000, DownlinkVolume: 3000,
+		}, 0x07},
+		{"no grant", nil, 0x01},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm, upfs := quotaChargingSession(t, 1)
+			upf := upfs[0]
+			rule := sm.UrrTable[upf.UUID()][1].Rule
+			info := quotaInfo(upf.UUID())
+			// A renewal must clear limits left over from the previous grant.
+			info.GrantedUnit.UplinkVolume = 70
+			info.GrantedUnit.DownlinkVolume = 60
+			p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
+			info.Triggers = nil // Keep QUOTA_EXHAUSTED.
+			info.GrantedUnit = tc.grant
+			p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
+			request, err := pfcp_message.BuildSessionModificationRequest(
+				upf.NodeID.IP.String(), upf.UUID(), sm, nil, nil, nil, nil, []*smf_context.URR{rule})
+			require.NoError(t, err)
+			wire, err := request.Marshal()
+			require.NoError(t, err)
+			decoded, err := message.Parse(wire)
+			require.NoError(t, err)
+			updates := decoded.(*message.SessionModificationRequest).UpdateURR
+			require.Len(t, updates, 1)
+			require.True(t, updates[0].HasVOLQU())
+			quota, err := updates[0].VolumeQuota()
+			require.NoError(t, err)
+			want := ie.VolumeQuotaFields{Flags: tc.flags}
+			if tc.grant != nil {
+				want.TotalVolume = tc.grant.TotalVolume
+				want.UplinkVolume = tc.grant.UplinkVolume
+				want.DownlinkVolume = tc.grant.DownlinkVolume
+			}
+			require.Equal(t, &want, quota)
+		})
+	}
 }
 
 func TestChargingQuotaThresholdUsesRemainingTotalVolume(t *testing.T) {

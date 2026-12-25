@@ -47,12 +47,13 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 		State:      context.RULE_INITIAL,
 	}
 	urr := &context.URR{
-		URRID:             400,
-		MeasureMethod:     context.MesureMethodVol,
-		MeasurementPeriod: 30 * time.Second,
-		QuotaValidityTime: 2 * time.Minute,
-		VolumeThreshold:   1_000,
-		VolumeQuota:       2_000,
+		URRID:               400,
+		MeasureMethod:       context.MesureMethodVol,
+		MeasurementPeriod:   30 * time.Second,
+		QuotaValidityTime:   2 * time.Minute,
+		VolumeThreshold:     1_000,
+		UplinkVolumeQuota:   2_000,
+		DownlinkVolumeQuota: 3_000,
 		ReportingTrigger: pfcptype.ReportingTrigger{
 			Flags: pfcptype.RPT_TRIG_PERIO | pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU | pfcptype.RPT_TRIG_QUVTI,
 		},
@@ -247,10 +248,7 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 	require.Equal(t, uint64(1_000), threshold.DownlinkVolume)
 	quota, err := findIE(t, urrChildren, ie.VolumeQuota).VolumeQuota()
 	require.NoError(t, err)
-	require.True(t, quota.HasTOVOL())
-	require.False(t, quota.HasULVOL())
-	require.False(t, quota.HasDLVOL())
-	require.Equal(t, uint64(2_000), quota.TotalVolume)
+	require.Equal(t, &ie.VolumeQuotaFields{Flags: 0x06, UplinkVolume: 2_000, DownlinkVolume: 3_000}, quota)
 	measurementInformation, err := findIE(t, urrChildren, ie.MeasurementInformation).MeasurementInformation()
 	require.NoError(t, err)
 	require.Equal(t, uint8(0x11), measurementInformation)
