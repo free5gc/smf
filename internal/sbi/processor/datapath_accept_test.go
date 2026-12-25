@@ -120,6 +120,7 @@ func setupCreateTest(t *testing.T, pfcpClient *acceptTestPFCPClient) *processor.
 	require.NoError(t, err)
 	service.SMF = mockSmf
 	mockSmf.EXPECT().Context().Return(smf_context.GetSelf()).AnyTimes()
+	mockSmf.EXPECT().Config().Return(&testConfig).AnyTimes()
 	mockSmf.EXPECT().Consumer().Return(smfConsumer).AnyTimes()
 	p.SetActivePFCPClient(pfcpClient)
 
@@ -132,6 +133,27 @@ func setupCreateTest(t *testing.T, pfcpClient *acceptTestPFCPClient) *processor.
 
 func acceptTestStatusURIPath(pduSessionID int32) string {
 	return fmt.Sprintf("/namf-callback/v1/smContextStatus/%s/%d", acceptTestSupi, pduSessionID)
+}
+
+func acceptTestCreateRequest(pduSessionID int32) models.PostSmContextsRequestBody {
+	snssaiInfo := testConfig.Configuration.SNssaiInfo[0]
+	plmnID := &models.PlmnIdNid{Mcc: "208", Mnc: "93"}
+	return models.PostSmContextsRequestBody{
+		JsonData: &models.Smf_PDUSess_SmContextCreateData{
+			Supi:               acceptTestSupi,
+			PduSessionId:       pduSessionID,
+			Dnn:                snssaiInfo.DnnInfos[0].Dnn,
+			SNssai:             snssaiInfo.SNssai,
+			Guami:              &models.Guami{PlmnId: plmnID},
+			AnType:             models.AccessType_3_GPP_ACCESS,
+			ServingNetwork:     plmnID,
+			SmContextStatusUri: acceptTestAMF + acceptTestStatusURIPath(pduSessionID),
+		},
+		BinaryDataN1SmMessage: &multipart.RelatedContent{
+			Content: buildPDUSessionEstablishmentRequest(
+				uint8(pduSessionID), uint8(pduSessionID), nasie.PDUSessType_IPv4),
+		},
+	}
 }
 
 // createAcceptTestSMContext runs the SM Context Create handler. The
@@ -153,25 +175,7 @@ func createAcceptTestSMContext(
 		closeGate = func() { close(ownGate) }
 	}
 
-	snssaiInfo := testConfig.Configuration.SNssaiInfo[0]
-	plmnID := &models.PlmnIdNid{Mcc: "208", Mnc: "93"}
-	request := models.PostSmContextsRequestBody{
-		JsonData: &models.Smf_PDUSess_SmContextCreateData{
-			Supi:               acceptTestSupi,
-			PduSessionId:       pduSessionID,
-			Dnn:                snssaiInfo.DnnInfos[0].Dnn,
-			SNssai:             snssaiInfo.SNssai,
-			Guami:              &models.Guami{PlmnId: plmnID},
-			AnType:             models.AccessType_3_GPP_ACCESS,
-			ServingNetwork:     plmnID,
-			SmContextStatusUri: acceptTestAMF + acceptTestStatusURIPath(pduSessionID),
-		},
-		BinaryDataN1SmMessage: &multipart.RelatedContent{
-			Content: buildPDUSessionEstablishmentRequest(
-				uint8(pduSessionID), uint8(pduSessionID), nasie.PDUSessType_IPv4),
-		},
-	}
-
+	request := acceptTestCreateRequest(pduSessionID)
 	httpRecorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(httpRecorder)
 	p.HandlePDUSessionSMContextCreate(c, request, gate)

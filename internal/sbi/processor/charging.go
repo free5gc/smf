@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"sync"
@@ -75,15 +76,20 @@ func (p *Processor) chargingRetryBudget() time.Duration {
 	return factory.SmfConfig.GetChargingRetryBudget()
 }
 
-func (p *Processor) CreateChargingSession(smContext *smf_context.SMContext) {
-	_, problemDetails, err := p.Consumer().SendConvergedChargingRequest(smContext, smf_context.CHARGING_INIT, nil)
-	if problemDetails != nil {
-		logger.ChargingLog.Errorf("Send Charging Data Request[Init] Failed Problem[%+v]", problemDetails)
-	} else if err != nil {
-		logger.ChargingLog.Errorf("Send Charging Data Request[Init] Error[%+v]", err)
-	} else {
-		logger.ChargingLog.Infof("Send Charging Data Request[Init] successfully")
+func (p *Processor) CreateChargingSession(smContext *smf_context.SMContext) (*models.ProblemDetails, error) {
+	_, problem, err := p.Consumer().SendConvergedChargingRequest(smContext, smf_context.CHARGING_INIT, nil)
+	return problem, err
+}
+
+// Distinguish a subscriber restriction from a network failure (TS 32.291 Table 6.1.7.3-1).
+func chargingDenied(problem *models.ProblemDetails) bool {
+	switch problem.Cause {
+	case "USER_UNKNOWN":
+		return problem.Status == http.StatusNotFound
+	case "END_USER_REQUEST_DENIED", "END_USER_REQUEST_REJECTED", "QUOTA_LIMIT_REACHED":
+		return problem.Status == http.StatusForbidden
 	}
+	return false
 }
 
 func (p *Processor) UpdateChargingSession(

@@ -10,6 +10,25 @@ import (
 	smf_context "github.com/free5gc/smf/internal/context"
 )
 
+func TestChargingMissingReferenceBeforeBuild(t *testing.T) {
+	c, err := NewConsumer(&nupfTestApp{smfContext: &smf_context.SMFContext{}})
+	require.NoError(t, err)
+	sm := &smf_context.SMContext{Smf_PDUSess_SmContextCreateData: &models.Smf_PDUSess_SmContextCreateData{}}
+	usage := []models.Chf_ConvCharging_MultipleUnitUsage{{
+		UsedUnitContainer: []models.Chf_ConvCharging_UsedUnitContainer{{TotalVolume: 1}},
+	}}
+	for _, kind := range []smf_context.RequestType{smf_context.CHARGING_UPDATE, smf_context.CHARGING_RELEASE} {
+		_, problem, sendErr := c.SendConvergedChargingRequest(sm, kind, usage)
+		require.Error(t, sendErr)
+		require.Nil(t, problem)
+		_, pending, pendingErr := sm.PendingChargingRequest(kind)
+		require.NoError(t, pendingErr)
+		require.Nil(t, pending)
+	}
+	require.Equal(t, int32(1), sm.NextChargingSequenceNumber())
+	require.Equal(t, int32(1), sm.NextUsedUnitSequenceNumber())
+}
+
 func TestChargingRequestPreparationReusesOriginalRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

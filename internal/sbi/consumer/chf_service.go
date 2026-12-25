@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +139,10 @@ func (s *nchfService) prepareConvergedChargingRequest(
 		request.RetransmissionIndicator = true
 		return request, ref, nil
 	}
+	// Building a new request consumes invocation and usage sequence numbers.
+	if strings.TrimSpace(smContext.ChargingDataRef) == "" {
+		return nil, "", fmt.Errorf("charging session has no resource reference")
+	}
 	request = s.buildConvergedChargingRequest(smContext, multipleUnitUsage)
 	if err = smContext.StorePendingChargingRequest(requestType, smContext.ChargingDataRef, request); err != nil {
 		return nil, "", err
@@ -209,7 +214,7 @@ func (s *nchfService) SendConvergedChargingRequestContext(
 		request := &ConvCharging.ChargingdataPostRequest{RequestBody: req}
 		rsp, localErr := client.DefaultApi.ChargingdataPost(ctx, request)
 		requestErr = localErr
-		if localErr == nil {
+		if localErr == nil && rsp != nil {
 			response, location = rsp.Chf_ConvCharging_ChargingDataResponse, rsp.Location
 		}
 	case smf_context.CHARGING_UPDATE:
@@ -239,28 +244,57 @@ func (s *nchfService) SendConvergedChargingRequestContext(
 		return nil, openapi.ProblemDetailsSystemFailure(requestErr.Error()), nil
 	}
 
-	switch requestType {
-	case smf_context.CHARGING_INIT:
-		parts := strings.Split(location, "/")
-		smContext.ChargingDataRef = parts[len(parts)-1]
-	case smf_context.CHARGING_UPDATE:
+	if requestType == smf_context.CHARGING_INIT || requestType == smf_context.CHARGING_UPDATE {
 		if response == nil {
-			return nil, nil, fmt.Errorf("charging update returned no response body")
+			return nil, nil, fmt.Errorf("charging request returned no response body")
 		}
 		if response.InvocationSequenceNumber != req.InvocationSequenceNumber {
 			return nil, nil, fmt.Errorf("%w: got %d want %d", smf_context.ErrChargingResponseSequence,
 				response.InvocationSequenceNumber, req.InvocationSequenceNumber)
 		}
+		if requestType == smf_context.CHARGING_INIT {
+			if result := response.InvocationResult; result != nil && result.Error != nil {
+				return nil, nil, fmt.Errorf("charging Create returned 201 with invocation error: %s", result.Error.Cause)
+			}
+			ref, refErr := chargingDataReference(location)
+			if refErr != nil {
+				return nil, nil, refErr
+			}
+			smContext.ChargingDataRef = ref
+		}
 	}
 	return response, nil, nil
+}
+
+// TS 32.291 Table 6.1.3.2.3.1-4 requires a Location identifying the
+// individual resource. The generated client substitutes the escaped segment verbatim.
+func chargingDataReference(location string) (string, error) {
+	u, err := url.Parse(location)
+	if err != nil || u.Fragment != "" || (u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("invalid charging Location")
+	}
+	_, ref, found := strings.Cut(u.EscapedPath(), "/chargingdata/")
+	decoded, err := url.PathUnescape(ref)
+	if !found || err != nil || strings.TrimSpace(decoded) == "" || strings.Contains(ref, "/") ||
+		decoded == "." || decoded == ".." {
+		return "", fmt.Errorf("charging Location has no valid resource reference")
+	}
+	return ref, nil
 }
 
 // Preserve the actual HTTP status even for union response models or statuses
 // without a generated ProblemDetails field. An error response is never success.
 func chargingHTTPProblem(apiError openapi.GenericOpenAPIError) *models.ProblemDetails {
-	var problem models.ProblemDetails
-	if err := json.Unmarshal(apiError.Body(), &problem); err != nil {
-		problem.Detail = apiError.Error()
+	var body struct {
+		models.ProblemDetails
+		InvocationResult *models.Chf_ConvCharging_InvocationResult `json:"invocationResult"`
+	}
+	err := json.Unmarshal(apiError.Body(), &body)
+	problem := body.ProblemDetails
+	if err != nil {
+		problem = models.ProblemDetails{Detail: apiError.Error()}
+	} else if problem.Cause == "" && body.InvocationResult != nil && body.InvocationResult.Error != nil {
+		problem = *body.InvocationResult.Error
 	}
 	problem.Status = int32(apiError.ErrorStatus)
 	if problem.Cause == "" {
