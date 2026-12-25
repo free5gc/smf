@@ -303,10 +303,23 @@ func ResolveRef(id string, pduSessID int32) (string, error) {
 
 func NewSMContext(id string, pduSessID int32) *SMContext {
 	smContext := new(SMContext)
+	teids := []*uint32{
+		&smContext.LocalDLTeid, &smContext.LocalULTeid,
+		&smContext.LocalULTeidForSplitPDUSession, &smContext.LocalDLTeidForSplitPDUSession,
+	}
+	for i, dst := range teids {
+		teid, err := GenerateTEID()
+		if err != nil {
+			for _, allocated := range teids[:i] {
+				ReleaseTEID(*allocated)
+			}
+			return nil
+		}
+		*dst = teid
+	}
+
 	// Create Ref and identifier
 	smContext.Ref = uuid.New().URN()
-	smContextPool.Store(smContext.Ref, smContext)
-	canonicalRef.Store(canonicalName(id, pduSessID), smContext.Ref)
 
 	smContext.Log = logger.PduSessLog.WithFields(logrus.Fields{
 		logger.FieldSupi:         id,
@@ -371,29 +384,10 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
 		}
 	}
 
-	var err error
-	smContext.LocalDLTeid, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalULTeid, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalULTeidForSplitPDUSession, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalDLTeidForSplitPDUSession, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
 	smContext.NrdcIndicator = false
 
+	smContextPool.Store(smContext.Ref, smContext)
+	canonicalRef.Store(canonicalName(id, pduSessID), smContext.Ref)
 	return smContext
 }
 
