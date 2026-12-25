@@ -51,10 +51,12 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 		MeasureMethod:     context.MesureMethodVol,
 		MeasurementPeriod: 30 * time.Second,
 		QuotaValidityTime: 2 * time.Minute,
+		QuotaHoldingTime:  257 * time.Second,
 		VolumeThreshold:   1_000,
 		VolumeQuota:       2_000,
 		ReportingTrigger: pfcptype.ReportingTrigger{
-			Flags: pfcptype.RPT_TRIG_PERIO | pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU | pfcptype.RPT_TRIG_QUVTI,
+			Flags: pfcptype.RPT_TRIG_PERIO | pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU |
+				pfcptype.RPT_TRIG_QUVTI | pfcptype.RPT_TRIG_QUHTI,
 		},
 		MeasurementInformation: pfcptype.MeasurementInformation{
 			Flags: pfcptype.MeasureInfoMNOP | pfcptype.MeasureInfoMBQE,
@@ -235,6 +237,8 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 	require.True(t, reportingTriggers.HasVOLTH())
 	require.True(t, reportingTriggers.HasVOLQU())
 	require.True(t, reportingTriggers.HasQUVTI())
+	require.True(t, reportingTriggers.HasQUHTI())
+	require.Equal(t, []byte{0, 0, 1, 1}, findIE(t, urrChildren, ie.QuotaHoldingTime).Payload)
 	measurementPeriod, err := findIE(t, urrChildren, ie.MeasurementPeriod).MeasurementPeriod()
 	require.NoError(t, err)
 	require.Equal(t, 30*time.Second, measurementPeriod)

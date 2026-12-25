@@ -116,8 +116,12 @@ type Configuration struct {
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
 }
 
-// Charging configures converged charging (Nchf) retries.
+// Charging configures converged charging (Nchf).
 type Charging struct {
+	// DefaultQuotaHoldingTime is in seconds, used only when the CHF omits
+	// quotaHoldingTime. Zero disables idle expiry by default.
+	DefaultQuotaHoldingTime int32 `yaml:"defaultQuotaHoldingTime,omitempty" valid:"optional"`
+
 	// RetryBudget is how long a failed Charging Data Update/Release keeps being
 	// retransmitted with the same invocation sequence number (TS 32.290 5.5.2)
 	// before the SMF gives up on it and continues with a new sequence.
@@ -136,7 +140,13 @@ const (
 )
 
 func (c *Charging) validate() error {
-	if c == nil || c.RetryBudget == nil {
+	if c == nil {
+		return nil
+	}
+	if c.DefaultQuotaHoldingTime < 0 {
+		return fmt.Errorf("charging.defaultQuotaHoldingTime must be non-negative (seconds)")
+	}
+	if c.RetryBudget == nil {
 		return nil
 	}
 	if budget := *c.RetryBudget; budget < MinChargingRetryBudget || budget > MaxChargingRetryBudget {
@@ -1106,6 +1116,19 @@ func (c *Config) GetCertKeyPath() string {
 	c.RLock()
 	defer c.RUnlock()
 	return c.Configuration.Sbi.Tls.Key
+}
+
+// GetDefaultQuotaHoldingTime returns the local inactivity period in seconds.
+func (c *Config) GetDefaultQuotaHoldingTime() int32 {
+	if c == nil {
+		return 0
+	}
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration == nil || c.Configuration.Charging == nil {
+		return 0
+	}
+	return c.Configuration.Charging.DefaultQuotaHoldingTime
 }
 
 // GetChargingRetryBudget returns how long a charging request is retransmitted

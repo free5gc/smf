@@ -28,3 +28,15 @@ func TestChargingRetryBudget(t *testing.T) {
 	tooLong := 20 * time.Minute
 	require.Error(t, (&Charging{RetryBudget: &tooLong}).validate())
 }
+
+func TestDefaultQuotaHoldingTime(t *testing.T) {
+	var cfg *Config
+	require.Zero(t, cfg.GetDefaultQuotaHoldingTime())
+	cfg = &Config{Configuration: &Configuration{}}
+	require.Zero(t, cfg.GetDefaultQuotaHoldingTime())
+	require.NoError(t, yaml.Unmarshal([]byte("charging:\n  defaultQuotaHoldingTime: 90\n"), cfg.Configuration))
+	require.NoError(t, cfg.Configuration.Charging.validate())
+	require.Equal(t, int32(90), cfg.GetDefaultQuotaHoldingTime())
+	cfg.Configuration.Charging.DefaultQuotaHoldingTime = -1
+	require.ErrorContains(t, cfg.Configuration.Charging.validate(), "defaultQuotaHoldingTime")
+}

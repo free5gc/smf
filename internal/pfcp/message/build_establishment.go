@@ -561,6 +561,10 @@ func newCreateURRIE(urr *context.URR) (*ie.IE, error) {
 	if quota := newVolumeQuotaIE(urr); quota != nil {
 		children = append(children, quota)
 	}
+	// TS 29.244 8.2.48: IE 71 carries the inactivity period in seconds.
+	if urr.QuotaHoldingTime > 0 {
+		children = append(children, ie.NewQuotaHoldingTime(urr.QuotaHoldingTime))
+	}
 	children = append(children, newMeasurementInformationIE(urr.MeasurementInformation))
 	// 3GPP TS 29.244 V17.10.0, Table 7.5.2.4-1 and clause 8.2.132:
 	// Provide the validity duration in seconds when expiry reporting is requested.

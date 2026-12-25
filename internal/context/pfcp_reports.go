@@ -63,6 +63,15 @@ func (smContext *SMContext) handleReports(
 			report.UrrId, report.UpfId, report.ReportTpye, report.TotalVolume,
 			report.UplinkVolume, report.DownlinkVolume,
 		)
+		// TS 29.244 5.2.2.3.1: the UPF discarded the remaining quota.
+		// Do not reissue that credit on a subsequent rule update without a grant.
+		if report.ReportTpye == models.Chf_ConvCharging_TriggerType_QHT {
+			if rule := smContext.GetUrrRule(report.UpfId, report.UrrId); rule != nil && rule.QuotaHoldingTime > 0 {
+				rule.VolumeQuota = 0
+				rule.QuotaHoldingTime = 0
+				rule.ReportingTrigger.Flags &^= pfcptype.RPT_TRIG_QUHTI
+			}
+		}
 		smContext.UrrReports = append(smContext.UrrReports, report)
 	}
 	return errors.Join(decodeErrors...)
@@ -136,6 +145,8 @@ func usageReportFromIE(
 
 func identityTriggerType(trigger *ie.IE) models.Chf_ConvCharging_TriggerType {
 	switch {
+	case trigger.HasQUHTI():
+		return models.Chf_ConvCharging_TriggerType_QHT
 	case trigger.HasVOLTH():
 		return models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD
 	case trigger.HasVOLQU():

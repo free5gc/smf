@@ -273,6 +273,8 @@ type ChargingInfo struct {
 	// QuotaReportingTriggers holds the CHF preferences even when the current
 	// grant or UPF capabilities do not allow a trigger to be provisioned.
 	QuotaReportingTriggers pfcptype.ReportingTrigger
+	// A supplied list overrides local defaults, including when it is empty.
+	QuotaTriggersProvided bool
 	// QuotaResultCode keeps a per-rating-group CHF failure (RATING_FAILED,
 	// END_USER_SERVICE_DENIED) until a later grant succeeds; no credit is requested for
 	// such a group outside regular usage reporting.

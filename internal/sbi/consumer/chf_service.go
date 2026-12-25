@@ -1,6 +1,7 @@
 package consumer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -40,6 +41,12 @@ func (s *nchfService) getConvergedChargingClient(uri string) *ConvCharging.APICl
 	configuration := ConvCharging.NewConfiguration()
 	configuration.SetBasePath(uri)
 	configuration.SetMetrics(sbi_metrics.SbiMetricHook)
+	if cfg := s.consumer.Config(); cfg.GetDefaultQuotaHoldingTime() > 0 {
+		httpClient := openapi.NewHttp2Client(strings.HasPrefix(uri, "https:"), cfg.GetTLSVerify(),
+			openapi.ClientTimeout, cfg.GetReadIdleTimeout(), cfg.GetPingTimeout())
+		httpClient.Transport = quotaHoldingTimeTransport{httpClient.Transport}
+		configuration.SetHTTPClient(httpClient)
+	}
 	client = ConvCharging.NewAPIClient(configuration)
 
 	s.ConvergedChargingMu.RUnlock()
@@ -203,6 +210,11 @@ func (s *nchfService) SendConvergedChargingRequestContext(
 		location   string
 		requestErr error
 	)
+	defaultHoldingTime := s.consumer.Config().GetDefaultQuotaHoldingTime()
+	var body bytes.Buffer
+	if defaultHoldingTime > 0 && requestType != smf_context.CHARGING_RELEASE {
+		ctx = context.WithValue(ctx, quotaHoldingTimeKey{}, &body)
+	}
 	// Keep each generated API request explicit, then handle HTTP errors once.
 	switch requestType {
 	case smf_context.CHARGING_INIT:
@@ -250,6 +262,12 @@ func (s *nchfService) SendConvergedChargingRequestContext(
 		if response.InvocationSequenceNumber != req.InvocationSequenceNumber {
 			return nil, nil, fmt.Errorf("%w: got %d want %d", smf_context.ErrChargingResponseSequence,
 				response.InvocationSequenceNumber, req.InvocationSequenceNumber)
+		}
+	}
+	if defaultHoldingTime > 0 && response != nil && len(response.MultipleUnitInformation) > 0 {
+		err = applyQuotaHoldingTimeDefault(body.Bytes(), response.MultipleUnitInformation, defaultHoldingTime)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	return response, nil, nil
