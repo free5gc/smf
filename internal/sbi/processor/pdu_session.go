@@ -129,6 +129,13 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	}
 
 	smContext := smf_context.NewSMContext(createData.Supi, createData.PduSessionId)
+	if smContext == nil {
+		logger.PduSessLog.Errorf("No local TEIDs available for SUPI[%s] PDU session[%d]",
+			createData.Supi, createData.PduSessionId)
+		p.makeEstRejectRes(c, establishmentRequest.PDUSessionID(), establishmentRequest.ProcedureTransactionID(),
+			nasie.Cause5GSM_InsufRsrc, &smf_errors.N1SmError)
+		return
+	}
 	smContext.SetState(smf_context.ActivePending)
 	smContext.Smf_PDUSess_SmContextCreateData = createData
 	smContext.UpdateAccessNetworkInfo(createData.UeLocation, createData.UeTimeZone)
