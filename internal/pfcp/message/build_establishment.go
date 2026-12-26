@@ -159,7 +159,7 @@ func PrepareSessionEstablishmentRequest(
 				return nil, nil, fmt.Errorf("build Create FAR %d: %w", far.FARID, buildErr)
 			}
 			createFARs = append(createFARs, createFAR)
-			changes.add(&far.State, context.RULE_CREATE)
+			changes.addFAR(far)
 		}
 	}
 

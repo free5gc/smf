@@ -18,6 +18,24 @@ func (changes *RuleChanges) add(state *context.RuleState, next context.RuleState
 	})
 }
 
+// TS 29.244 V17.10.0, 6.3.2.2 and 6.3.3.2-3: a successful
+// response confirms creation or removal. A rejected request leaves prior rules in place.
+func (changes *RuleChanges) addFAR(far *context.FAR) {
+	operation := far.State
+	changes.commits = append(changes.commits, func() {
+		if far.State != operation {
+			return
+		}
+		switch operation {
+		case context.RULE_INITIAL:
+			far.Installed = true
+		case context.RULE_REMOVE:
+			far.Installed = false
+		}
+		far.State = context.RULE_CREATE
+	})
+}
+
 func (changes *RuleChanges) addURR(sm *context.SMContext, upfID string, id uint32) {
 	previous := sm.GetUrrState(upfID, id)
 	changes.commits = append(changes.commits, func() {

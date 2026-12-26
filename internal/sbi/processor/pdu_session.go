@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -846,11 +847,31 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			smContext.Log.Errorf("Handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
 		}
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_RSP:
-		if err = smf_context.
-			HandlePDUSessionResourceModifyResponseTransfer(relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
-			smContext.Log.Errorf("Handle PDUSessionResourceModifyResponseTransfer failed: %+v", err)
+		dlIP, dlTEID, decodeErr := smf_context.HandlePDUSessionResourceModifyResponseTransfer(
+			relatedBytes(body.BinaryDataN2SmInformation), smContext)
+		// TS 29.502 V17.12.0 Table 6.1.3.3.4.2.2-2: reject invalid N2 SM information.
+		if decodeErr != nil {
+			smContext.Log.Errorf("Handle PDUSessionResourceModifyResponseTransfer failed: %+v", decodeErr)
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, smf_errors.N2SmError.Cause)
+			c.JSON(http.StatusForbidden, models.Smf_PDUSess_SmContextUpdateError{Error: &smf_errors.N2SmError})
+			return
 		}
 		p.reportQosFlowFailures(smContext)
+		if dlIP != nil && (smContext.State() == smf_context.Active || smContext.State() == smf_context.ModificationPending) {
+			if err = p.updateDownlinkTunnel(smContext, dlIP, dlTEID); err != nil {
+				smContext.Log.Errorf("Update downlink tunnel: %v", err)
+				// TS 29.502 V17.12.0 Table 6.1.3.3.4.2.2-2 and TS 29.500 V17.15.0
+				// Table 5.2.7.2-1: distinguish a UPF timeout from an internal failure.
+				problem := models.Smf_PDUSess_ExtProblemDetails{Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE"}
+				if errors.Is(err, context.DeadlineExceeded) {
+					problem.Status, problem.Cause = http.StatusGatewayTimeout, "UPF_NOT_RESPONDING"
+				}
+				smContext.SetState(smf_context.Active)
+				c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+				c.JSON(int(problem.Status), models.Smf_PDUSess_SmContextUpdateError{Error: &problem})
+				return
+			}
+		}
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL:
 		if err = smf_context.HandlePDUSessionResourceModifyUnsuccessfulTransfer(
 			relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {

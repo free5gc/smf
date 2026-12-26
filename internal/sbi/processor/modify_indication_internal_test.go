@@ -346,6 +346,13 @@ func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
 	}))
 	require.NoError(t, sm.SelectDefaultDataPath())
 	sm.Tunnel.UpdateANInformation(net.ParseIP("10.100.0.5").To4(), 0x42)
+	// UpdateANInformation queues an update for an existing FAR. This
+	// fixture still needs to create those FARs in its first PFCP request.
+	for _, path := range sm.Tunnel.DataPathPool {
+		if path.Activated {
+			path.FirstDPNode.DownLinkTunnel.PDR.FAR.State = smf_context.RULE_INITIAL
+		}
+	}
 	sm.PFCPContext[upfAddr].RemoteSEID = 0x258
 	sm.SetState(smf_context.Active)
 
@@ -354,7 +361,7 @@ func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
 	e.p.SetActivePFCPClient(client)
 	e.p.ActivateUPFSession(sm, nil) // install the session as establishment did
 	require.Len(t, client.requests, 1)
-	<-client.requests
+	require.NotEmpty(t, (<-client.requests).CreateFAR)
 	return e
 }
 
