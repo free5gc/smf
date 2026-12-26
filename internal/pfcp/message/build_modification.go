@@ -390,8 +390,10 @@ func newUpdateURRIE(urr *context.URR) (*ie.IE, error) {
 		children = append(children, quota)
 	}
 	children = append(children, newMeasurementInformationIE(urr.MeasurementInformation))
-	if !urr.QuotaValidityTime.IsZero() {
-		children = append(children, ie.NewQuotaValidityTime(urr.QuotaValidityTime.Sub(pfcpTimeEpoch)))
+	// 3GPP TS 29.244 V17.10.0, Table 7.5.4.4-1 and clause 8.2.132:
+	// Send the validity duration in seconds when provisioning a new validity time.
+	if urr.QuotaValidityTime > 0 {
+		children = append(children, ie.NewQuotaValidityTime(urr.QuotaValidityTime))
 	}
 	return ie.NewUpdateURR(children...), nil
 }

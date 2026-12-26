@@ -4,17 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -29,6 +32,225 @@ import (
 )
 
 // Quota calculation and PFCP delivery.
+
+func TestChargingQuotaValidityTimeInPFCPUpdate(t *testing.T) {
+	const (
+		validity  = models.Chf_ConvCharging_TriggerType_VALIDITY_TIME
+		threshold = models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD
+		exhausted = models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED
+	)
+	for _, tc := range []struct {
+		name          string
+		features      []byte
+		triggers      []models.Chf_ConvCharging_TriggerType
+		validityTime  int32
+		previousGrant bool
+		wantValidity  time.Duration
+		wantThreshold bool
+		wantQuota     bool
+	}{
+		{
+			name: "validity and volume", features: []byte{0, 0, 0, 0x04},
+			triggers: []models.Chf_ConvCharging_TriggerType{validity, threshold, exhausted}, validityTime: 60,
+			wantValidity: time.Minute, wantThreshold: true, wantQuota: true,
+		},
+		{
+			name: "validity only", features: []byte{0, 0, 0, 0x04},
+			triggers: []models.Chf_ConvCharging_TriggerType{validity}, validityTime: 60, wantValidity: time.Minute,
+		},
+		{
+			name:     "UPF without VTIME",
+			triggers: []models.Chf_ConvCharging_TriggerType{validity, threshold}, validityTime: 60, wantThreshold: true,
+		},
+		{
+			name: "renewal without validity trigger", features: []byte{0, 0, 0, 0x04},
+			triggers: []models.Chf_ConvCharging_TriggerType{threshold}, previousGrant: true, wantThreshold: true,
+		},
+		{
+			name: "renewal with zero validity", features: []byte{0, 0, 0, 0x04},
+			triggers: []models.Chf_ConvCharging_TriggerType{threshold, validity}, previousGrant: true, wantThreshold: true,
+		},
+		{
+			name: "negative validity", features: []byte{0, 0, 0, 0x04},
+			triggers: []models.Chf_ConvCharging_TriggerType{threshold, validity}, validityTime: -1, wantThreshold: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm, upfs := quotaChargingSession(t, 1)
+			upf := upfs[0]
+			upf.SetUPFunctionFeatures(tc.features)
+			rule := sm.UrrTable[upf.UUID()][1].Rule
+			info := quotaInfo(upf.UUID())
+			if tc.previousGrant {
+				p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
+			}
+			info.ValidityTime = tc.validityTime
+			info.VolumeQuotaThreshold = 20
+			info.Triggers = nil
+			for _, triggerType := range tc.triggers {
+				info.Triggers = append(info.Triggers, models.Chf_ConvCharging_Trigger{TriggerType: triggerType})
+			}
+			p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
+			request, err := pfcp_message.BuildSessionModificationRequest(
+				upf.NodeID.IP.String(), upf.UUID(), sm, nil, nil, nil, nil, []*smf_context.URR{rule})
+			require.NoError(t, err)
+			wire, err := request.Marshal()
+			require.NoError(t, err)
+			decoded, err := message.Parse(wire)
+			require.NoError(t, err)
+			parsed := decoded.(*message.SessionModificationRequest)
+			require.Len(t, parsed.UpdateURR, 1)
+			update := parsed.UpdateURR[0]
+			_, err = update.ReportingTriggers()
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantValidity != 0, update.HasQUVTI(), "quota validity reporting trigger")
+			assert.Equal(t, tc.wantThreshold, update.HasVOLTH(), "volume threshold reporting trigger")
+			assert.Equal(t, tc.wantQuota, update.HasVOLQU(), "volume quota reporting trigger")
+			gotValidity, err := update.QuotaValidityTime()
+			if tc.wantValidity == 0 {
+				require.ErrorIs(t, err, ie.ErrIENotFound)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.wantValidity, gotValidity)
+			}
+		})
+	}
+}
+
+func TestChargingRenewalAppliesTriggerSettingsFromCHF(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		triggersJSON       string
+		initialWithoutTime bool
+		wantValidity       time.Duration
+		wantVolume         bool
+	}{
+		{name: "omitted", wantValidity: 120 * time.Second, wantVolume: true},
+		{
+			name: "omitted after grant without validity time", initialWithoutTime: true,
+			wantValidity: 120 * time.Second, wantVolume: true,
+		},
+		{name: "empty", triggersJSON: `,"triggers":[]`},
+		{
+			name: "replacement", triggersJSON: `,"triggers":[{"triggerType":"VALIDITY_TIME"}]`,
+			wantValidity: 120 * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm, upfs := quotaChargingSession(t, 1)
+			upf := upfs[0]
+			upf.SetUPFunctionFeatures([]byte{0, 0, 0, 0x04})
+			info := quotaInfo(upf.UUID())
+			if tc.initialWithoutTime {
+				info.ValidityTime = 0
+			}
+			info.VolumeQuotaThreshold = 20
+			info.Triggers = append(info.Triggers, models.Chf_ConvCharging_Trigger{
+				TriggerType: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD,
+			})
+			report := sm.UrrReports[0]
+			calls := 0
+			server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
+				var request models.Chf_ConvCharging_ChargingDataRequest
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+				calls++
+				if calls == 1 {
+					chargingSuccess(t, w, &request, info)
+					return
+				}
+				// Write the JSON explicitly so an empty array survives the model's omitempty tag.
+				w.Header().Set("Content-Type", "application/json")
+				_, err := fmt.Fprintf(w, `{"invocationSequenceNumber":%d,"multipleUnitInformation":[`+
+					`{"ratingGroup":10,"uPFID":%q,"grantedUnit":{"totalVolume":200},`+
+					`"validityTime":120,"volumeQuotaThreshold":25%s}]}`,
+					request.InvocationSequenceNumber, upf.UUID(), tc.triggersJSON)
+				require.NoError(t, err)
+			})
+			sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
+			var updates []*ie.IE
+			client := &chargingPFCPClient{}
+			client.modify = func(request *message.SessionModificationRequest, _ *net.UDPAddr, local uint64) (
+				*message.SessionModificationResponse, error,
+			) {
+				wire, err := request.Marshal()
+				require.NoError(t, err)
+				decoded, err := message.Parse(wire)
+				require.NoError(t, err)
+				parsed := decoded.(*message.SessionModificationRequest)
+				require.Len(t, parsed.UpdateURR, 1)
+				updates = append(updates, parsed.UpdateURR[0])
+				return message.NewSessionModificationResponse(
+					0, 0, local, request.Sequence(), 0, ie.NewCause(ie.CauseRequestAccepted)), nil
+			}
+			p.SetActivePFCPClient(client)
+			p.ReportUsageAndUpdateQuota(sm)
+			sm.UrrReports = append(sm.UrrReports, report)
+			p.ReportUsageAndUpdateQuota(sm)
+			require.Len(t, updates, 2)
+			require.Equal(t, !tc.initialWithoutTime, updates[0].HasQUVTI())
+			require.True(t, updates[0].HasVOLTH())
+			require.True(t, updates[0].HasVOLQU())
+			update := updates[1]
+			assert.Equal(t, tc.wantValidity > 0, update.HasQUVTI())
+			assert.Equal(t, tc.wantVolume, update.HasVOLTH())
+			assert.Equal(t, tc.wantVolume, update.HasVOLQU())
+			validity, err := update.QuotaValidityTime()
+			if tc.wantValidity == 0 {
+				require.ErrorIs(t, err, ie.ErrIENotFound)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantValidity, validity)
+			}
+			threshold, thresholdErr := update.VolumeThreshold()
+			quota, quotaErr := update.VolumeQuota()
+			require.NoError(t, quotaErr)
+			assert.Equal(t, uint64(200), quota.TotalVolume, "refresh forwarding quota independently of reporting")
+			if tc.wantVolume {
+				require.NoError(t, thresholdErr)
+				assert.Equal(t, uint64(175), threshold.TotalVolume)
+			} else {
+				assert.ErrorIs(t, thresholdErr, ie.ErrIENotFound)
+			}
+		})
+	}
+}
+
+func TestChargingRenewalKeepsTimersUntilCHFReplacesTriggers(t *testing.T) {
+	p, sm, upfs := quotaChargingSession(t, 1)
+	info := quotaInfo(upfs[0].UUID())
+	info.Triggers = []models.Chf_ConvCharging_Trigger{
+		{
+			TriggerType:     models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT,
+			TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT, VolumeLimit: 3600,
+		},
+		{TriggerType: models.Chf_ConvCharging_TriggerType_MAX_NUMBER_OF_CHANGES_IN_CHARGING_CONDITIONS, EventLimit: 3600},
+	}
+	charging := sm.ChargingInfo[1]
+	sm.SMLock.Lock()
+	defer sm.SMLock.Unlock()
+	defer func() {
+		if charging.VolumeLimitExpiryTimer != nil {
+			charging.VolumeLimitExpiryTimer.Stop()
+		}
+		if charging.EventLimitExpiryTimer != nil {
+			charging.EventLimitExpiryTimer.Stop()
+		}
+	}()
+	p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
+	volumeTimer, eventTimer := charging.VolumeLimitExpiryTimer, charging.EventLimitExpiryTimer
+	require.NotNil(t, volumeTimer)
+	require.NotNil(t, eventTimer)
+
+	info.Triggers = nil
+	p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
+	assert.Same(t, volumeTimer, charging.VolumeLimitExpiryTimer)
+	assert.Same(t, eventTimer, charging.EventLimitExpiryTimer)
+
+	info.Triggers = []models.Chf_ConvCharging_Trigger{}
+	p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
+	assert.Nil(t, charging.VolumeLimitExpiryTimer)
+	assert.Nil(t, charging.EventLimitExpiryTimer)
+}
 
 func TestChargingQuotaThresholdUsesRemainingTotalVolume(t *testing.T) {
 	for _, tc := range []struct {
@@ -157,6 +379,9 @@ func TestOfflineChargingThresholdKeepsUsageVolume(t *testing.T) {
 
 func TestChargingQuotaRecoveryContinuesOnlyUnsentUPF(t *testing.T) {
 	p, sm, upfs := quotaChargingSession(t, 2)
+	for _, upf := range upfs {
+		upf.SetUPFunctionFeatures([]byte{0, 0, 0, 0x04})
+	}
 	var chfCalls atomic.Int32
 	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
 		chfCalls.Add(1)
@@ -189,12 +414,6 @@ func TestChargingQuotaRecoveryContinuesOnlyUnsentUPF(t *testing.T) {
 	require.NotEmpty(t, work.chfResponse)
 	require.True(t, work.usageConsumed)
 	require.Empty(t, sm.UrrReports)
-	dates := make(map[string]time.Time)
-	for _, upf := range upfs {
-		for _, entry := range sm.UrrTable[upf.UUID()] {
-			dates[upf.UUID()] = entry.Rule.QuotaValidityTime
-		}
-	}
 	sm.UrrReports = append(sm.UrrReports, smf_context.UsageReport{UrrId: 1, UpfId: upfs[0].UUID(), TotalVolume: 20})
 	p.SetActivePFCPClient(client)
 	retryChargingNow(p)
@@ -202,7 +421,7 @@ func TestChargingQuotaRecoveryContinuesOnlyUnsentUPF(t *testing.T) {
 	for _, upf := range upfs {
 		require.Equal(t, 1, counts[upf.NodeID.IP.String()])
 		for _, entry := range sm.UrrTable[upf.UUID()] {
-			require.Equal(t, dates[upf.UUID()], entry.Rule.QuotaValidityTime)
+			require.Equal(t, time.Minute, entry.Rule.QuotaValidityTime)
 		}
 	}
 	state, lastErr = sm.ChargingUpdateResult()
@@ -320,7 +539,7 @@ func TestChargingRetryRejectsChangedPFCPBindingBeforeMutatingQuota(t *testing.T)
 			retryChargingNow(p)
 			rule := sm.UrrTable[upfs[0].UUID()][1].Rule
 			require.Zero(t, rule.VolumeQuota, "a response for the old binding cannot modify its replacement")
-			require.True(t, rule.QuotaValidityTime.IsZero())
+			require.Zero(t, rule.QuotaValidityTime)
 			state, err := sm.ChargingUpdateResult()
 			require.Equal(t, smf_context.ChargingUpdateQuotaPending, state)
 			require.Error(t, err)
@@ -1242,11 +1461,25 @@ func chargingReleaseOrderServer(t *testing.T, handler http.HandlerFunc) *httptes
 	return s
 }
 
-func chargingReleaseOrderProfile(name models.Nrf_NFMgmt_ServiceName, root string) models.Nrf_NFDisc_NFProfile {
+func chargingReleaseOrderProfile(name models.Nrf_NFMgmt_ServiceName, serverURL string) models.Nrf_NFDisc_NFProfile {
 	return models.Nrf_NFDisc_NFProfile{NfServices: []models.Nrf_NFDisc_NFService{{
-		ServiceName: name, ApiPrefix: root, Scheme: models.UriScheme_HTTP,
+		ServiceName: name, Scheme: models.UriScheme_HTTP, IpEndPoints: testIPEndPoints(serverURL),
 		NfServiceStatus: models.Nrf_NFMgmt_NFServiceStatus_REGISTERED,
 	}}}
+}
+
+// testIPEndPoints advertises an httptest server through ipEndPoints, as an NF
+// registers itself in the NRF; an absolute apiPrefix is not accepted.
+func testIPEndPoints(serverURL string) []models.Nrf_NFMgmt_IpEndPoint {
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(serverURL, "http://"))
+	if err != nil {
+		panic(err)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil {
+		panic(err)
+	}
+	return []models.Nrf_NFMgmt_IpEndPoint{{Ipv4Address: host, Port: int32(portNumber)}}
 }
 
 func chargingReleaseOrderFailure(t *testing.T, w http.ResponseWriter) {

@@ -50,11 +50,11 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 		URRID:             400,
 		MeasureMethod:     context.MesureMethodVol,
 		MeasurementPeriod: 30 * time.Second,
-		QuotaValidityTime: time.Date(1900, time.January, 1, 0, 2, 0, 0, time.UTC),
+		QuotaValidityTime: 2 * time.Minute,
 		VolumeThreshold:   1_000,
 		VolumeQuota:       2_000,
 		ReportingTrigger: pfcptype.ReportingTrigger{
-			Flags: pfcptype.RPT_TRIG_PERIO | pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU,
+			Flags: pfcptype.RPT_TRIG_PERIO | pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU | pfcptype.RPT_TRIG_QUVTI,
 		},
 		MeasurementInformation: pfcptype.MeasurementInformation{
 			Flags: pfcptype.MeasureInfoMNOP | pfcptype.MeasureInfoMBQE,
@@ -234,6 +234,7 @@ func TestBuildSessionEstablishmentRequestMapsRulesWithGoPFCP(t *testing.T) {
 	require.True(t, reportingTriggers.HasPERIO())
 	require.True(t, reportingTriggers.HasVOLTH())
 	require.True(t, reportingTriggers.HasVOLQU())
+	require.True(t, reportingTriggers.HasQUVTI())
 	measurementPeriod, err := findIE(t, urrChildren, ie.MeasurementPeriod).MeasurementPeriod()
 	require.NoError(t, err)
 	require.Equal(t, 30*time.Second, measurementPeriod)

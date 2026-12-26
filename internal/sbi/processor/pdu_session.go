@@ -74,6 +74,21 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
+	// TS 24.501 7.3.1 c), d): the PTI of a UE-requested procedure is an assigned value (TS 24.007 11.2.3.1a)
+	switch pti := establishmentRequest.ProcedureTransactionID(); pti {
+	case reservedPTI:
+		// The message is ignored: no SM context, and no N1 SM message for the UE
+		logger.PduSessLog.Warnf("Ignore PDU Session Establishment Request with the reserved PTI[%d]", pti)
+		p.nasErrorResponse(c, http.StatusForbidden, models.PostSmContextsResponse403{
+			JsonData: &models.Smf_PDUSess_SmContextCreateError{Error: &smf_errors.N1SmError},
+		})
+		return
+	case unassignedPTI:
+		logger.PduSessLog.Warnf("PDU Session Establishment Request with the unassigned PTI; answer 5GSM STATUS")
+		p.makeGSMStatusRes(c, establishmentRequest.PDUSessionID(), pti, nasie.Cause5GSM_InvalidPTIValue)
+		return
+	}
+
 	createData := request.JsonData
 	// ServingNetwork is mandatory for SM Context Create Request, if it is missing, reject the request with 400 Bad Request
 	if createData.ServingNetwork == nil {
@@ -313,10 +328,23 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
-	// If PCF prepares default Pcc Rule, SMF do not need to create defaultDataPath.
+	// Initial PCC installation is atomic. On failure no rule is active, so
+	// reject establishment instead of creating a default path (TS 23.503 6.2.2.1).
 	if err = smContext.ApplyPccRules(smPolicyDecision); err != nil {
-		smContext.Log.Errorf("apply sm policy decision error: %+v", err)
-		p.reportApplyPccRulesFailure(smContext, err)
+		smContext.Log.Errorf("Apply initial PCC rules: %v", err)
+		smContext.SetState(smf_context.InActive)
+		// Report synchronously before cleanup deletes the SM Policy Association
+		// (TS 29.512 4.2.4.15). The session is already being rejected.
+		var ruleErr *smf_context.PccRuleError
+		if errors.As(err, &ruleErr) {
+			if _, reportErr := p.Consumer().SendSMPolicyAssociationUpdateByRuleReports(
+				&smContext.SelectedPCFProfile, smContext.SMPolicyID, ruleErr.RuleReports); reportErr != nil {
+				smContext.Log.Errorf("Report initial PCC rule failures: %v", reportErr)
+			}
+		}
+		p.makeEstRejectResAndReleaseSMContext(c, smContext,
+			nasie.Cause5GSM_NwFailure, &smf_errors.NetworkFailure)
+		return
 	}
 
 	// SelectDefaultDataPath() will create a default data path if default data path is not found.
@@ -430,9 +458,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	// Set at a UPF that chooses the split tunnel's F-TEID, which the Modify
 	// Confirm Transfer of the split carries: it is built after its answer.
 	var splitConfirmAfterPFCP bool
-	// The rules of a split, or of its end, at the UPFs after the AN UPF on
-	// the split tunnel's path, by UPF.
-	var splitRules map[string]*PFCPState
+	var movedQFIs map[uint8]bool
+	pathRules := make(map[string]*PFCPState)
 	// Set by an accepted PDU Session Resource Modify Indication: puts back the
 	// split state the indication found if the UPF refuses the N4 update.
 	var restoreSplitState func()
@@ -463,6 +490,16 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			} // Depends on the reason why N4 fail
 			c.Set(sbi.IN_PB_DETAILS_CTX_STR, updateSmContextError.JsonData.Error.Cause)
 			c.JSON(http.StatusForbidden, updateSmContextError)
+			return
+		}
+
+		// TS 24.501 7.3.1 d): a 5GSM message with the reserved PTI is ignored; c): a PDU SESSION MODIFICATION
+		// REQUEST or RELEASE REQUEST with the unassigned PTI is answered with a 5GSM STATUS, cause #81
+		_, isModificationRequest := gsmMessage.(*message.PDUSessModReq)
+		_, isReleaseRequest := gsmMessage.(*message.PDUSessRelReq)
+		if pti := gsmMessage.ProcedureTransactionID(); pti == reservedPTI ||
+			(pti == unassignedPTI && (isModificationRequest || isReleaseRequest)) {
+			p.refuseUnknownPTI(c, smContext, pti)
 			return
 		}
 
@@ -580,9 +617,19 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 			return
 		case *message.PDUSessModComplete:
-			smContext.StopT3591()
-		case *message.PDUSessModRej:
-			smContext.StopT3591()
+			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
+				smContext.StopT3591()
+				if m.PTI == 0 {
+					p.completePolicyAllocationFromN1(smContext)
+				}
+			}
+		case *message.PDUSessModCmdRej:
+			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
+				smContext.StopT3591()
+				if m.PTI == 0 {
+					p.failPolicyAllocation(smContext, true)
+				}
+			}
 		}
 	}
 
@@ -667,8 +714,10 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				if dataPath.Activated {
 					for curDataPathNode := dataPath.FirstDPNode; curDataPathNode != nil; curDataPathNode = curDataPathNode.Next() {
 						if curDataPathNode.IsANUPF() {
-							urrList = append(urrList, curDataPathNode.UpLinkTunnel.PDR.URR...)
-							p.QueryReport(smContext, curDataPathNode.UPF, urrList, models.Chf_ConvCharging_TriggerType_USER_LOCATION_CHANGE)
+							rules := pfcpStateForNode(pathRules, curDataPathNode)
+							rules.urrList = append(rules.urrList, curDataPathNode.UpLinkTunnel.PDR.URR...)
+							p.QueryReport(smContext, rules.upf, rules.urrList,
+								models.Chf_ConvCharging_TriggerType_USER_LOCATION_CHANGE)
 						}
 					}
 				}
@@ -679,9 +728,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		// Set FAR and An, N3 Release Info
 		// TODO: Deactivate all datapath in ANUPF
-		farList = []*smf_context.FAR{}
-		for _, dataPath := range smContext.Tunnel.DataPathPool {
-			ANUPF := dataPath.FirstDPNode
+		for _, ANUPF := range append(masterAccessNodes(smContext), secondaryAccessNodes(smContext)...) {
 			DLPDR := ANUPF.DownLinkTunnel.PDR
 			if DLPDR == nil {
 				smContext.Log.Warnf("Access network resource is released")
@@ -690,7 +737,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				DLPDR.FAR.ApplyAction.Forw = false
 				DLPDR.FAR.ApplyAction.Buff = true
 				DLPDR.FAR.ApplyAction.Nocp = true
-				farList = append(farList, DLPDR.FAR)
+				rules := pfcpStateForNode(pathRules, ANUPF)
+				rules.farList = append(rules.farList, DLPDR.FAR)
 				sendPFCPModification = true
 				smContext.SetState(smf_context.PFCPModification)
 			}
@@ -732,8 +780,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				DLPDR.State = smf_context.RULE_UPDATE
 				DLPDR.FAR.State = smf_context.RULE_UPDATE
 
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
+				pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
 			}
 		}
 
@@ -741,18 +788,16 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			HandlePDUSessionResourceSetupResponseTransfer(relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
 			smContext.Log.Errorf("Handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
 		} else if smContext.NrdcIndicator {
-			for _, pdr := range pdrList {
-				// Remove all PDRs and FARs except the default PDR
-				if pdr.Precedence != 255 {
-					pdr.State = smf_context.RULE_REMOVE
-					for _, far := range farList {
-						if far == pdr.FAR {
-							far.State = smf_context.RULE_REMOVE
-						}
+			for _, rules := range pathRules {
+				for _, pdr := range rules.pdrList {
+					// Remove all PDRs and FARs except the default PDR.
+					if pdr.Precedence != 255 {
+						pdr.State = smf_context.RULE_REMOVE
+						pdr.FAR.State = smf_context.RULE_REMOVE
 					}
 				}
 			}
-			if err = smContext.ApplyDcPccRulesOnDcTunnel(); err != nil {
+			if err = smContext.ApplyDcPccRulesOnDcTunnel(nil); err != nil {
 				smContext.Log.Errorf("ApplyDcPccRulesOnDcTunnel failed: %+v", err)
 			}
 			for _, dataPath := range dcTunnel.DataPathPool {
@@ -785,17 +830,13 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 					ULPDR.State = smf_context.RULE_INITIAL
 					ULPDR.FAR.State = smf_context.RULE_INITIAL
 
-					pdrList = append(pdrList, DLPDR)
-					farList = append(farList, DLPDR.FAR)
-
-					pdrList = append(pdrList, ULPDR)
-					farList = append(farList, ULPDR.FAR)
-
-					urrList = append(urrList, ULPDR.URR...)
-					urrList = append(urrList, DLPDR.URR...)
+					rules := pfcpStateForNode(pathRules, ANUPF)
+					rules.addPDRs(DLPDR, ULPDR)
+					rules.urrList = append(rules.urrList, ULPDR.URR...)
+					rules.urrList = append(rules.urrList, DLPDR.URR...)
 				}
 			}
-			splitRules = splitPathRules(tunnel, dcTunnel, true)
+			addSplitPathRules(pathRules, tunnel, dcTunnel, true)
 		}
 		p.reportQosFlowFailures(smContext)
 		sendPFCPModification = true
@@ -838,178 +879,51 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		}
 		p.reportQosFlowFailures(smContext)
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND:
-		// This handler only processes changes in the number of tunnels:
-		// 1. Single tunnel to dual tunnels (1->2)
-		// 2. Dual tunnels to single tunnel (2->1)
-		// Does NOT handle modifications between same number of tunnels (1->1 or 2->2). It doesn't make sense.
-
-		// After check the smContext is active, change it to modification pending
 		smContext.CheckState(smf_context.Active)
 		smContext.SetState(smf_context.ModificationPending)
+		movedQFIs, err = smf_context.HandlePDUSessionResourceModifyIndicationTransfer(
+			relatedBytes(body.BinaryDataN2SmInformation), smContext)
+		if err != nil {
+			p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
+			return
+		}
 
-		// The Modify Confirm Transfer is built before any rule is changed, so
-		// that an indication the SMF cannot confirm leaves the session as it is.
 		var n2CfmBuf []byte
 		if smContext.NrdcIndicator {
-			smContext.Log.Infof("Both tunnels are active - Tunnel TEID: %d, DCTunnel TEID: %d",
-				smContext.Tunnel.ANInformation.TEID, smContext.DCTunnel.ANInformation.TEID)
-
-			if n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransfer(
-				smContext, smContext.Tunnel, smContext.LocalULTeid); err != nil {
+			n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransfer(
+				smContext, tunnel, smContext.LocalULTeid, movedQFIs)
+			if err != nil {
 				p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
 				return
 			}
-
-			// avtivate the rules for specified QoS traffic on Tunnel
-			for _, dataPath := range tunnel.DataPathPool {
-				if dataPath.Activated {
-					ANUPF := dataPath.FirstDPNode
-					DLPDR := ANUPF.DownLinkTunnel.PDR
-					if DLPDR.Precedence == 255 {
-						continue
-					}
-
-					DLPDR.State = smf_context.RULE_INITIAL
-					DLPDR.FAR.State = smf_context.RULE_INITIAL
-
-					pdrList = append(pdrList, DLPDR)
-					farList = append(farList, DLPDR.FAR)
-				}
-			}
-
-			// remove the rules on DCTunnel
-			for _, dataPath := range dcTunnel.DataPathPool {
-				if dataPath.Activated {
-					ANUPF := dataPath.FirstDPNode
-					ULPDR := ANUPF.UpLinkTunnel.PDR
-					DLPDR := ANUPF.DownLinkTunnel.PDR
-					if DLPDR.Precedence == 255 {
-						continue
-					}
-
-					ULPDR.State = smf_context.RULE_REMOVE
-					ULPDR.FAR.State = smf_context.RULE_REMOVE
-					DLPDR.State = smf_context.RULE_REMOVE
-					DLPDR.FAR.State = smf_context.RULE_REMOVE
-
-					pdrList = append(pdrList, ULPDR)
-					farList = append(farList, ULPDR.FAR)
-
-					pdrList = append(pdrList, DLPDR)
-					farList = append(farList, DLPDR.FAR)
-				}
-			}
-
-			splitRules = splitPathRules(tunnel, dcTunnel, false)
-
-			// re-initialize DCTunnel
+			addQoSMobilityRules(pathRules, tunnel, dcTunnel, movedQFIs, false)
 			smContext.DCTunnel = smf_context.NewUPTunnel()
-			smContext.NrdcIndicator, sendPFCPModification = false, true
+			smContext.NrdcIndicator = false
 			restoreSplitState = func() { smContext.NrdcIndicator, smContext.DCTunnel = true, dcTunnel }
-
-			smContext.Log.Infoln("Release DCTunnel")
 		} else {
-			smContext.Log.Infof("Only master tunnel is active - Tunnel TEID: %d", smContext.Tunnel.ANInformation.TEID)
-
-			// handle the PDU session resource modify indication transfer message
-			if err = smf_context.HandlePDUSessionResourceModifyIndicationTransfer(
-				relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
-				smContext.Log.Errorf("Handle PDUSessionResourceModifyIndicationTransfer failed: %+v", err)
-				sendPFCPModification = false
-			} else if !smContext.NrdcIndicator {
-				// Without the Additional DL QoS Flow per TNL Information IE the
-				// indication does not split the session (1->1), which this
-				// handler does not support (TS 38.413 8.2.5.2 "if accepted").
-				err = errors.New("no Additional DL QoS Flow per TNL Information: the PDU session is not split")
-				sendPFCPModification = false
-			} else {
-				// apply the rules on DCTunnel
-				if err = smContext.ApplyDcPccRulesOnDcTunnel(); err != nil {
-					smContext.Log.Errorf("ApplyDcPccRulesOnDcTunnel failed: %+v", err)
-				} else if splitConfirmAfterPFCP = splitFTEIDChosenByUPF(smContext.DCTunnel); splitConfirmAfterPFCP {
-					err = smf_context.CheckModifyConfirm(smContext.DCTunnel)
-				} else {
-					n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext)
-				}
-				if err != nil {
-					sendPFCPModification = false
-				} else {
-					// append the rules on DCTunnel
-					for _, dataPath := range dcTunnel.DataPathPool {
-						if dataPath.Activated {
-							ANUPF := dataPath.FirstDPNode
-							ULPDR := ANUPF.UpLinkTunnel.PDR
-							DLPDR := ANUPF.DownLinkTunnel.PDR
-							if DLPDR.Precedence == 255 {
-								continue
-							}
-
-							ULPDR.FAR.ApplyAction = pfcptype.ApplyAction{
-								Buff: false,
-								Drop: false,
-								Dupl: false,
-								Forw: true,
-								Nocp: false,
-							}
-							DLPDR.FAR.ApplyAction = pfcptype.ApplyAction{
-								Buff: false,
-								Drop: false,
-								Dupl: false,
-								Forw: true,
-								Nocp: false,
-							}
-
-							DLPDR.State = smf_context.RULE_INITIAL
-							DLPDR.FAR.State = smf_context.RULE_INITIAL
-							ULPDR.State = smf_context.RULE_INITIAL
-							ULPDR.FAR.State = smf_context.RULE_INITIAL
-
-							pdrList = append(pdrList, DLPDR)
-							farList = append(farList, DLPDR.FAR)
-
-							pdrList = append(pdrList, ULPDR)
-							farList = append(farList, ULPDR.FAR)
-
-							urrList = append(urrList, ULPDR.URR...)
-							urrList = append(urrList, DLPDR.URR...)
-						}
-					}
-
-					// remove the rules for specified QoS traffic on Tunnel
-					for _, dataPath := range tunnel.DataPathPool {
-						if dataPath.Activated {
-							ANUPF := dataPath.FirstDPNode
-							DLPDR := ANUPF.DownLinkTunnel.PDR
-							if DLPDR.Precedence == 255 {
-								continue
-							}
-
-							DLPDR.State = smf_context.RULE_REMOVE
-							DLPDR.FAR.State = smf_context.RULE_REMOVE
-
-							pdrList = append(pdrList, DLPDR)
-							farList = append(farList, DLPDR.FAR)
-							urrList = append(urrList, DLPDR.URR...)
-						}
-					}
-					splitRules = splitPathRules(tunnel, dcTunnel, true)
-					smContext.NrdcIndicator, sendPFCPModification = true, true
-					restoreSplitState = func() {
-						smContext.NrdcIndicator, smContext.DCTunnel = false, smf_context.NewUPTunnel()
-					}
-
-					smContext.Log.Infoln("Activate DCTunnel")
-				}
-			}
-			if !sendPFCPModification {
-				// No rule was changed and nothing was sent to the UPF: drop the
-				// split state the steps above may have set up.
+			restoreSplitState = func() {
 				smContext.NrdcIndicator = false
 				smContext.DCTunnel = smf_context.NewUPTunnel()
+				clear(smContext.DCPCCRules)
+			}
+			if err = smContext.ApplyDcPccRulesOnDcTunnel(movedQFIs); err == nil {
+				splitConfirmAfterPFCP, err = smf_context.SplitUPFChoosesFTEID(dcTunnel, movedQFIs)
+				if err == nil && !splitConfirmAfterPFCP {
+					n2CfmBuf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext, movedQFIs)
+				}
+			}
+			if err != nil {
+				for _, path := range dcTunnel.DataPathPool {
+					path.DeactivateDcTunnelAndPDR(smContext)
+				}
+				restoreSplitState()
 				p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
 				return
 			}
+			addQoSMobilityRules(pathRules, tunnel, dcTunnel, movedQFIs, true)
+			smContext.NrdcIndicator = true
 		}
+		sendPFCPModification = true
 
 		smContext.SetState(smf_context.PFCPModification)
 		response.BinaryDataN2SmInformation = related("PDU_RES_MOD_CFM", n2CfmBuf)
@@ -1071,18 +985,19 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 		}
 
+		splitQFIs := dcTunnel.SplitQFIs()
 		for _, dataPath := range tunnel.DataPathPool {
 			if dataPath.Activated {
 				ANUPF := dataPath.FirstDPNode
 				DLPDR := ANUPF.DownLinkTunnel.PDR
 
-				// skip the specified QoS traffic rules on Tunnel if DC is activated
-				if smContext.NrdcIndicator && DLPDR.Precedence != 255 {
+				// TS 38.413 V17.15.0 §8.4.4.2: update the endpoint of
+				// the flows still using the master bearer.
+				if smContext.NrdcIndicator && dataPath.CarriesSplitQFI(splitQFIs) {
 					continue
 				}
 
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
+				pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
 			}
 		}
 
@@ -1096,8 +1011,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 					continue
 				}
 
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
+				pfcpStateForNode(pathRules, ANUPF).addPDRs(DLPDR)
 			}
 		}
 
@@ -1121,6 +1035,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		smContext.SetState(smf_context.ModificationPending)
 		response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "Handover"}
 	}
+
+	p.completePolicyAllocationFromN2(smContext, smContextUpdateData.N2SmInfoType)
 
 	switch smContextUpdateData.HoState {
 	case models.Smf_PDUSess_HoState_PREPARING:
@@ -1218,14 +1134,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// Wait till the state becomes Active again
 		// TODO: implement sleep wait in concurrent architecture
 
-		for _, dataPath := range tunnel.DataPathPool {
-			if dataPath.Activated {
-				ANUPF := dataPath.FirstDPNode
-				DLPDR := ANUPF.DownLinkTunnel.PDR
-
-				pdrList = append(pdrList, DLPDR)
-				farList = append(farList, DLPDR.FAR)
-			}
+		for _, ANUPF := range masterAccessNodes(smContext) {
+			pfcpStateForNode(pathRules, ANUPF).addPDRs(ANUPF.DownLinkTunnel.PDR)
 		}
 
 		// remove indirect forwarding path
@@ -1283,7 +1193,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		if sendPFCPModification {
 			pfcpResponseStatus = p.updateAnUpfPfcpSession(smContext, pdrList, farList, barList, qerList, urrList,
-				splitRules)
+				pathRules)
 		}
 
 		switch pfcpResponseStatus {
@@ -1294,7 +1204,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 			smContext.SetState(smf_context.Active)
 			if splitConfirmAfterPFCP {
-				if n2Buf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext); err != nil {
+				if n2Buf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext, movedQFIs); err != nil {
 					restoreSplitState()
 					p.rejectPDUSessionResourceModifyIndication(c, smContext, err)
 					break
@@ -1302,8 +1212,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				response.BinaryDataN2SmInformation = related("PDU_RES_MOD_CFM", n2Buf)
 			}
 			if restoreSplitState != nil && !smContext.NrdcIndicator {
-				// The split ended: its PDRs are removed, and with them the
-				// F-TEIDs that the UPF chose for them.
+				// The split ended and its rules have been removed by the UPF.
+				for _, path := range dcTunnel.DataPathPool {
+					path.DeactivateDcTunnelAndPDR(smContext)
+				}
+				clear(smContext.DCPCCRules)
+				// F-TEIDs assigned directly to the split PDRs were freed.
 				for _, sessionContext := range smContext.PFCPContext {
 					sessionContext.ForgetSplitFTEIDs()
 				}
@@ -1405,13 +1319,6 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// So, local release smCtx and notify AMF after sending PDUSessionResourceReleaseCommand
 		p.queueSMContextRelease(smContext, true)
 	}
-}
-
-// splitFTEIDChosenByUPF reports whether the AN UPF of the split tunnel chooses
-// its F-TEIDs (TS 29.244 5.5.1).
-func splitFTEIDChosenByUPF(dcTunnel *smf_context.UPTunnel) bool {
-	anNode := dcTunnel.ANNode()
-	return anNode != nil && anNode.UPF.AllocatesFTEID()
 }
 
 // rejectPDUSessionResourceModifyIndication answers a PDU Session Resource
@@ -1685,8 +1592,7 @@ func (p *Processor) makeEstRejectRes(
 
 	postSmContextsError := models.PostSmContextsResponse403{
 		JsonData: &models.Smf_PDUSess_SmContextCreateError{
-			Error:   sbiError,
-			N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
+			Error: sbiError,
 		},
 	}
 	reject := &message.PDUSessEstRej{
@@ -1697,9 +1603,62 @@ func (p *Processor) makeEstRejectRes(
 	if buf, err := reject.MarshalBinary(); err != nil {
 		logger.PduSessLog.Errorf("Build GSM PDUSessionEstablishmentReject failed: %+v", err)
 	} else {
-		postSmContextsError.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+		n1 := related("GSM_NAS", buf)
+		postSmContextsError.BinaryDataN1SmMessage = n1
+		postSmContextsError.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: n1.ContentID}
 	}
 	p.nasErrorResponse(c, int(sbiError.Status), postSmContextsError)
+}
+
+// TS 24.007 11.2.3.1a: the procedure transaction identity values that are not assigned values
+const (
+	unassignedPTI uint8 = 0
+	reservedPTI   uint8 = 255
+)
+
+// makeGSMStatusRes answers an SM Context Create request with a 5GSM STATUS for the given PDU session identity and
+// PTI.
+func (p *Processor) makeGSMStatusRes(c *gin.Context, pduSessionID uint8, pti uint8, cause uint8) {
+	postSmContextsError := models.PostSmContextsResponse403{
+		JsonData: &models.Smf_PDUSess_SmContextCreateError{
+			Error:   &smf_errors.N1SmError,
+			N1SmMsg: &models.RefToBinaryData{ContentId: "GSM_NAS"},
+		},
+	}
+	status := &message.Status5GSM{PDUSessId: pduSessionID, PTI: pti, Cause5GSM: &nasie.Cause5GSM{Value: cause}}
+	if buf, err := status.MarshalBinary(); err != nil {
+		logger.PduSessLog.Errorf("Build GSM 5GSMStatus failed: %+v", err)
+	} else {
+		postSmContextsError.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+	}
+	p.nasErrorResponse(c, http.StatusForbidden, postSmContextsError)
+}
+
+// refuseUnknownPTI answers an SM Context Update request whose 5GSM message has a PTI that is not an assigned value:
+// the message is ignored for the reserved PTI, and answered with a 5GSM STATUS, cause #81 "invalid PTI value", for
+// the unassigned one (TS 24.501 7.3.1 c), d)). The PDU session is left as it is.
+func (p *Processor) refuseUnknownPTI(c *gin.Context, smContext *smf_context.SMContext, pti uint8) {
+	errResponse := models.UpdateSmContextResponse403{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateError{
+			Error: &smf_errors.N1SmError,
+		},
+	}
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errResponse.JsonData.Error.Cause)
+	if pti == reservedPTI {
+		smContext.Log.Warnf("Ignore a 5GSM message with the reserved PTI[%d]", pti)
+		c.JSON(http.StatusForbidden, errResponse)
+		return
+	}
+	smContext.Log.Warnf("5GSM request with the unassigned PTI; answer 5GSM STATUS")
+	buf, err := smf_context.BuildGSM5GSMStatus(smContext, pti, nasie.Cause5GSM_InvalidPTIValue)
+	if err != nil {
+		smContext.Log.Errorf("Build GSM 5GSMStatus failed: %+v", err)
+		c.JSON(http.StatusForbidden, errResponse)
+		return
+	}
+	errResponse.BinaryDataN1SmMessage = &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buf}
+	errResponse.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "GSM_NAS"}
+	c.Render(http.StatusForbidden, openapi.MultipartRelatedRender{Data: errResponse})
 }
 
 func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMContext, nasPdu []byte) {

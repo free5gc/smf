@@ -61,15 +61,16 @@ func (p *Processor) enforceSmPolicyUpdateResponse(
 			smContextRef)
 		return
 	}
-	smContext.SMLock.Lock()
-	defer smContext.SMLock.Unlock()
-
-	// TS 23.502 V17.15.0, 4.3.4.2 steps 2-3: do not apply a late policy response
-	// once the SMF has started releasing the session's resources.
-	switch smContext.State() {
-	case smf_context.InActive, smf_context.InActivePending:
+	// A response can request another QoS allocation just like a notification.
+	// Capture the previous rules/flows before enforcement and serialize with an
+	// outstanding N1/N2 procedure; otherwise only N4 would receive the new QoS.
+	// The shared guard also rejects responses for a releasing/deleted session.
+	unlock, status := p.lockPolicyUpdate(nil, smContext, decision)
+	if unlock == nil {
+		smContext.Log.Warnf("Cannot enforce the PCF policy response: status %d", status)
 		return
 	}
+	defer unlock()
 
 	// The decision is enforced in any case, so that its other policies, e.g. the PCC rules it
 	// removes, apply even if some of its PCC rules fail again.

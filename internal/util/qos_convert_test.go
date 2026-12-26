@@ -102,3 +102,27 @@ func TestBitRateToKbpsWithInvalidBitRateShouldReturnError(t *testing.T) {
 	}
 	t.Log("Passed.")
 }
+
+func TestBitRateToKbpsPreservesFractionBeforeScaling(t *testing.T) {
+	for input, expected := range map[string]uint64{
+		"1000.000000 Kbps": 1000,
+		"2.5 Mbps":         2500,
+		"1.001 Mbps":       1001,
+		"0.125 Gbps":       125000,
+		"999 bps":          0,
+	} {
+		t.Run(input, func(t *testing.T) {
+			actual, err := util.BitRateTokbps(input)
+			if err != nil || actual != expected {
+				t.Fatalf("BitRateTokbps(%q) = %d, %v; want %d", input, actual, err, expected)
+			}
+		})
+	}
+	for _, input := range []string{"-1 Mbps", "NaN Mbps", "Inf Mbps", "1 invalid", "18446744073709551616 Kbps"} {
+		t.Run(input, func(t *testing.T) {
+			if actual, err := util.BitRateTokbps(input); err == nil {
+				t.Fatalf("BitRateTokbps(%q) = %d without an error", input, actual)
+			}
+		})
+	}
+}
