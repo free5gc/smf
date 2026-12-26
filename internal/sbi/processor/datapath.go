@@ -932,13 +932,18 @@ func (p *Processor) updateDownlinkTunnel(sm *smf_context.SMContext, ip net.IP, t
 		header.Ipv6Address = ip.To16()
 	}
 	var state PFCPState
-	var targets []*smf_context.ForwardingParameters
+	var localTargets []*smf_context.ForwardingParameters
 	for _, path := range tunnel.DataPathPool {
 		if !path.Activated {
 			continue
 		}
 		node := path.FirstDPNode
 		far := node.DownLinkTunnel.PDR.FAR
+		// TS 29.244 V17.10.0 Table 7.5.2.3-2: re-creating a FAR after a split
+		// needs the current peer F-TEID. Keep its local parameters in sync
+		// on acceptance even while the FAR is absent from the UPF.
+		localTargets = append(localTargets, far.ForwardingParameters)
+
 		// TS 29.244 V17.10.0, 6.3.3.3: the UPF rejects updates for unknown
 		// rules. A split may remove this FAR while the primary path stays active.
 		if !far.Installed {
@@ -948,13 +953,12 @@ func (p *Processor) updateDownlinkTunnel(sm *smf_context.SMContext, ip net.IP, t
 			return errors.New("multiple AN UPFs for downlink tunnel")
 		}
 		state.upf = node.UPF
-		targets = append(targets, far.ForwardingParameters)
 		state.farList = append(state.farList, &smf_context.FAR{
 			FARID: far.FARID, State: smf_context.RULE_UPDATE,
 			ForwardingParameters: &smf_context.ForwardingParameters{OuterHeaderOnly: true, OuterHeaderCreation: header},
 		})
 	}
-	if len(targets) == 0 {
+	if len(state.farList) == 0 {
 		return errors.New("no active downlink for tunnel update")
 	}
 	// TS 29.244 V17.10.0, 6.3.3.2-3: rejection leaves the old rules installed.
@@ -973,7 +977,7 @@ func (p *Processor) updateDownlinkTunnel(sm *smf_context.SMContext, ip net.IP, t
 	if cause != ie.CauseRequestAccepted {
 		return fmt.Errorf("UPF rejected downlink tunnel update: cause %d", cause)
 	}
-	for _, params := range targets {
+	for _, params := range localTargets {
 		updated := *header
 		params.OuterHeaderCreation = &updated
 	}

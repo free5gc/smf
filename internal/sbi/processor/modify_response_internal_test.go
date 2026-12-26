@@ -224,3 +224,46 @@ func TestModifyResponseAfterSplitUpdatesInstalledDownlinkFARs(t *testing.T) {
 	require.Equal(t, smf_context.Active, e.sm.State())
 	require.Equal(t, uint32(0x77), e.sm.DCTunnel.ANInformation.TEID)
 }
+
+func TestModifyResponseSplitReleaseUsesLastAcceptedEndpoint(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	require.Equal(t, http.StatusOK, e.sendModifyIndication(t, modIndSplitTransfer()).Code)
+	require.True(t, e.sm.NrdcIndicator)
+	require.Len(t, e.pfcp.requests, 1)
+	split := <-e.pfcp.requests
+	require.Len(t, split.RemoveFAR, 1)
+	removed, err := split.RemoveFAR[0].FARID()
+	require.NoError(t, err)
+
+	const ip = "10.100.0.6"
+	require.Equal(t, http.StatusOK, e.sendModifyResponse(t, modIndGTPTunnel(ip, 0x44)).Code)
+	require.Len(t, e.pfcp.requests, 1)
+	update := <-e.pfcp.requests
+	require.Equal(t, split.SEID(), update.SEID())
+	require.Len(t, update.UpdateFAR, 1)
+	updated, err := update.UpdateFAR[0].FARID()
+	require.NoError(t, err)
+	require.NotEqual(t, removed, updated)
+
+	// A later rejected change must not leak into the restored FAR.
+	e.refuseN4()
+	require.Equal(t, http.StatusInternalServerError, e.sendModifyResponse(t, modIndGTPTunnel(ip, 0x45)).Code)
+	e.p.SetActivePFCPClient(e.pfcp)
+
+	release := &ngapie.PDUSessionResourceModifyIndicationTransfer{
+		DLQosFlowPerTNLInformation: modIndQosFlowPerTNL(ip, 0x44, 2),
+	}
+	require.Equal(t, http.StatusOK, e.sendModifyIndication(t, release).Code)
+	require.False(t, e.sm.NrdcIndicator)
+	require.Len(t, e.pfcp.requests, 1)
+	restore := <-e.pfcp.requests
+	require.Equal(t, split.SEID(), restore.SEID())
+	require.Len(t, restore.CreateFAR, 1)
+	restored, err := restore.CreateFAR[0].FARID()
+	require.NoError(t, err)
+	require.Equal(t, removed, restored)
+	header := outerHeaderCreation(t, restore.CreateFAR[0])
+	require.NotNil(t, header)
+	require.Equal(t, uint32(0x44), header.TEID)
+	require.True(t, header.IPv4Address.Equal(net.ParseIP(ip)))
+}
