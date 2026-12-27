@@ -509,6 +509,14 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			// TODO: implement sleep wait in concurrent architecture
 
 			HandlePDUSessionReleaseRequest(smContext, m)
+
+			// TS 23.502 4.3.4.2 steps 2-3: keep the UE IP reserved until all
+			// N4 releases succeed. On failure the session returns to Active.
+			pfcpResponseStatus = p.releaseSession(smContext, business_metrics.RELEASE_TRIGGER_UE_REQUESTED)
+			if pfcpResponseStatus != smf_context.SessionReleaseSuccess {
+				break
+			}
+
 			if smContext.SelectedUPF != nil && smContext.PDUAddress != nil {
 				smContext.Log.Infof("Release IP[%s]", smContext.PDUAddress)
 				upi.ReleaseUEIP(smContext.SelectedUPF, smContext.PDUAddress, smContext.UseStaticIP)
@@ -555,9 +563,6 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				}
 			}
 
-			smContext.SetState(smf_context.PFCPModification)
-
-			pfcpResponseStatus = p.releaseSession(smContext, business_metrics.RELEASE_TRIGGER_UE_REQUESTED)
 		case *message.PDUSessRelComplete:
 			// A Release Complete answers a PDU SESSION RELEASE COMMAND, i.e. a
 			// release that already deleted the N4 session (InActivePending, or

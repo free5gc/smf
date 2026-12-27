@@ -597,6 +597,70 @@ func releaseResponseRequest(
 	return recorder
 }
 
+func TestUEReleaseRetainsIPUntilN4DeletionSucceeds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		static bool
+	}{
+		{name: "dynamic"},
+		{name: "static", static: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm := chargingReleaseOrderSession(t)
+			prepareReleaseResponseTest(t, p, sm)
+			factory.SmfConfig.Configuration.T3592 = &factory.TimerValue{Enable: true, ExpireTime: time.Hour}
+			t.Cleanup(sm.StopT3592)
+
+			// A single-address pool makes premature reuse observable without racing another UE.
+			pool := smf_context.NewUEIPPool(&factory.UEIPPool{Cidr: "10.60.0.1/32"})
+			dnn := &smf_context.DnnUPFInfoItem{Dnn: sm.Dnn}
+			if tc.static {
+				dnn.StaticIPPools = []*smf_context.UeIPPool{pool}
+			} else {
+				dnn.UeIPPools = []*smf_context.UeIPPool{pool}
+			}
+			upf := sm.Tunnel.DataPathPool[1].FirstDPNode.UPF
+			upf.SNssaiInfos = []*smf_context.SnssaiUPFInfo{{DnnList: []*smf_context.DnnUPFInfoItem{dnn}}}
+			sm.SelectedUPF = &smf_context.UPNode{UPF: upf, NodeID: upf.NodeID}
+			sm.UseStaticIP = tc.static
+			addr := pool.Allocate(nil)
+			require.NotNil(t, addr)
+			sm.PDUAddress = addr
+
+			cause := ie.CauseRequestRejected
+			var calls int
+			p.SetActivePFCPClient(&fakeActivePFCPClient{deleteCtx: func(
+				_ context.Context, _ *message.SessionDeletionRequest, _ *net.UDPAddr, localSEID uint64,
+			) (*message.SessionDeletionResponse, error) {
+				calls++
+				if pool.Pool().Remain() != 0 || !sm.PDUAddress.Equal(addr) {
+					t.Errorf("UE IP %s released before the N4 response", addr)
+				}
+				return message.NewSessionDeletionResponse(0, 0, localSEID, 0, 0, ie.NewCause(cause)), nil
+			}})
+
+			rec := releaseResponseRequest(t, p, sm, chargingUERelease)
+			require.Equal(t, 1, calls)
+			require.Equal(t, http.StatusInternalServerError, rec.Code)
+			require.Equal(t, smf_context.Active, sm.State())
+			require.Nil(t, pool.Allocate(addr), "another UE must not acquire the active session's address")
+			require.Equal(t, addr, sm.PDUAddress)
+			require.Nil(t, sm.T3592)
+
+			cause = ie.CauseRequestAccepted
+			rec = releaseResponseRequest(t, p, sm, chargingUERelease)
+			require.Equal(t, 2, calls)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, smf_context.InActivePending, sm.State())
+			require.NotNil(t, sm.T3592)
+			require.Nil(t, sm.PDUAddress)
+			require.Equal(t, addr, pool.Allocate(addr))
+			smf_context.RemoveSMContext(sm.Ref)
+			require.Nil(t, pool.Allocate(addr), "old context cleanup must not free the new allocation")
+		})
+	}
+}
+
 func TestChargingReleaseDoesNotBlockAMFResponse(t *testing.T) {
 	for _, path := range []string{chargingUERelease, chargingUEN2First, chargingAMFRelease, "duplicate session"} {
 		t.Run(path, func(t *testing.T) {
