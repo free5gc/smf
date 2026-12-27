@@ -251,8 +251,8 @@ func (p *Processor) sendPeerPendingFARs(
 }
 
 func (p *Processor) QueryReport(smContext *smf_context.SMContext, upf *smf_context.UPF,
-	urrs []*smf_context.URR, reportResaon models.Chf_ConvCharging_TriggerType,
-) {
+	urrs []*smf_context.URR, reportReason models.Chf_ConvCharging_TriggerType,
+) error {
 	for _, urr := range urrs {
 		smContext.SetUrrState(upf.UUID(), urr.URRID, smf_context.RULE_QUERY)
 	}
@@ -263,13 +263,8 @@ func (p *Processor) QueryReport(smContext *smf_context.SMContext, upf *smf_conte
 	}
 
 	resChan := make(chan SendPfcpResult)
-	go p.modifyExistingPfcpSession(smContext, pfcpState, resChan, reportResaon)
-	pfcpResult := <-resChan
-
-	if pfcpResult.Err != nil {
-		logger.PduSessLog.Errorf("Query URR Report by PFCP Session Mod Request fail: %v", pfcpResult.Err)
-		return
-	}
+	go p.modifyExistingPfcpSession(smContext, pfcpState, resChan, reportReason)
+	return (<-resChan).Err
 }
 
 func (p *Processor) establishPfcpSession(

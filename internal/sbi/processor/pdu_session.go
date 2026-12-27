@@ -715,8 +715,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 						if curDataPathNode.IsANUPF() {
 							rules := pfcpStateForNode(pathRules, curDataPathNode)
 							rules.urrList = append(rules.urrList, curDataPathNode.UpLinkTunnel.PDR.URR...)
-							p.QueryReport(smContext, rules.upf, rules.urrList,
+							queryErr := p.QueryReport(smContext, rules.upf, rules.urrList,
 								models.Chf_ConvCharging_TriggerType_USER_LOCATION_CHANGE)
+							if queryErr != nil {
+								logger.ChargingLog.Errorf("Location change usage query failed: %v", queryErr)
+							}
 						}
 					}
 				}
