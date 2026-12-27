@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/ngap/aper"
 	ngapie "github.com/free5gc/ngap/ie"
 	"github.com/free5gc/openapi/models"
@@ -138,6 +139,25 @@ func buildSecurityIndication(ctx *SMContext) *ngapie.SecurityIndication {
 	return securityIndication
 }
 
+// NAS (TS 24.501 Table 9.11.4.11.1) and NGAP (TS 38.413 9.3.1.52)
+// use different values and order Ethernet and Unstructured differently.
+func ngapPDUSessionType(selected uint8) (*ngapie.PDUSessionType, error) {
+	switch selected {
+	case nasie.PDUSessType_IPv4:
+		return &ngapie.PDUSessionType{Value: ngapie.PDUSessionTypePresentIpv4}, nil
+	case nasie.PDUSessType_IPv6:
+		return &ngapie.PDUSessionType{Value: ngapie.PDUSessionTypePresentIpv6}, nil
+	case nasie.PDUSessType_IPv4v6:
+		return &ngapie.PDUSessionType{Value: ngapie.PDUSessionTypePresentIpv4v6}, nil
+	case nasie.PDUSessType_Ethernet:
+		return &ngapie.PDUSessionType{Value: ngapie.PDUSessionTypePresentEthernet}, nil
+	case nasie.PDUSessType_Unstructured:
+		return &ngapie.PDUSessionType{Value: ngapie.PDUSessionTypePresentUnstructured}, nil
+	default:
+		return nil, fmt.Errorf("invalid selected PDU session type %d", selected)
+	}
+}
+
 func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error) {
 	ANUPF := ctx.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
 	UpNode := ANUPF.UPF
@@ -164,6 +184,10 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 		},
 	})
 
+	sessionType, err := ngapPDUSessionType(ctx.SelectedPDUSessionType)
+	if err != nil {
+		return nil, err
+	}
 	n3IP, err := UpNode.N3Interfaces[0].IP(ctx.SelectedPDUSessionType)
 	if err != nil {
 		return nil, err
@@ -198,13 +222,9 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 			},
 		})
 	}
-	ieList = append(ieList,
-		// PDU Session Type
-		ngapie.PDUSessionResourceSetupRequestTransferIEs{
-			PDUSessionType: &ngapie.PDUSessionType{
-				Value: ngapie.PDUSessionTypePresentIpv4,
-			},
-		})
+	ieList = append(ieList, ngapie.PDUSessionResourceSetupRequestTransferIEs{
+		PDUSessionType: sessionType,
+	})
 
 	// QoS Flow Setup Request List
 	// use Default 5qi, arp
