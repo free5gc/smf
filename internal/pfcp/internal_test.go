@@ -754,18 +754,62 @@ func TestSendHeartbeatRequestRejectsMissingRecoveryTimeStamp(t *testing.T) {
 	}
 }
 
-func TestSendHeartbeatRequestRejectsUnexpectedResponse(t *testing.T) {
+func TestSendHeartbeatRequestTimesOutAfterUnexpectedResponse(t *testing.T) {
 	s, _ := startTestPfcpServer(t)
 	peerAddr, peerDone := startHeartbeatResponsePeer(t, func(req *message.HeartbeatRequest) (message.Message, error) {
 		return message.NewAssociationUpdateResponse(req.Sequence()), nil
 	})
 
 	_, err := s.SendHeartbeatRequest(context.Background(), peerAddr)
-	if err == nil || !strings.Contains(err.Error(), "unexpected response") {
-		t.Fatalf("SendHeartbeatRequest() error = %v, want unexpected response", err)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("SendHeartbeatRequest() error = %v, want timeout", err)
 	}
 	if peerErr := <-peerDone; peerErr != nil {
 		t.Fatalf("UPF peer error: %v", peerErr)
+	}
+}
+
+func TestTxUnexpectedResponseKeepsRequestPending(t *testing.T) {
+	s := NewPfcpServer(&fakeSmf{cfg: &factory.Config{}}, "127.0.0.1")
+	s.retransTimeout = time.Hour
+	peer := &net.UDPAddr{IP: net.ParseIP("192.0.2.51"), Port: PfcpPort}
+	response := make(chan RcvPfcpMsg, 1)
+	tx, err := s.newTxTransaction(peer, response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tx.complete(RcvPfcpMsg{}) })
+	tx.req = message.NewSessionEstablishmentRequest(0, 0, 0, tx.seq, 0)
+	startTxTimer(tx)
+	generation := txGeneration(tx)
+
+	for _, unexpected := range []message.Message{
+		message.NewSessionModificationResponse(0, 0, 1, tx.seq, 0),
+		message.NewVersionNotSupportedResponse(tx.seq),
+	} {
+		s.transactionHandler(unexpected, peer)
+		if pending, ok := s.loadTxTransaction(tx.id); !ok || pending != tx || txGeneration(tx) != generation {
+			t.Fatalf("%T removed the transaction or changed its timer", unexpected)
+		}
+		select {
+		case <-response:
+			t.Fatalf("%T notified the caller", unexpected)
+		default:
+		}
+	}
+
+	want := message.NewSessionEstablishmentResponse(0, 0, 1, tx.seq, 0)
+	s.transactionHandler(want, peer)
+	select {
+	case got := <-response:
+		if got.Msg != want {
+			t.Fatalf("received %T, want %T", got.Msg, want)
+		}
+	default:
+		t.Fatal("matching response was not delivered")
+	}
+	if _, ok := s.loadTxTransaction(tx.id); ok {
+		t.Fatal("completed transaction is still pending")
 	}
 }
 

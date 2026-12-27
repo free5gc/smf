@@ -256,6 +256,12 @@ func (s *PfcpServer) transactionHandler(msg message.Message, addr *net.UDPAddr) 
 		s.log.Debugf("no PFCP request transaction %q found for response", transactionID)
 		return
 	}
+	// TS 29.244 clauses 6.4 and 7.6.5: discard unexpected responses
+	// without interrupting retransmission of the pending request.
+	if !tx.matchesResponse(msg.MessageType()) {
+		s.log.Debugf("discarding unexpected %s for PFCP transaction %q", msg.MessageTypeName(), transactionID)
+		return
+	}
 	tx.complete(RcvPfcpMsg{RemoteAddr: *addr, Msg: msg})
 }
 
