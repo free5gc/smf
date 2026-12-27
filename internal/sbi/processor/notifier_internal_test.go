@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,78 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 )
+
+func TestChargingNotificationReportsPFCPResult(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cause      uint8
+		err        error
+		missingUPF bool
+		status     int
+	}{
+		{"accepted", ie.CauseRequestAccepted, nil, false, http.StatusNoContent},
+		{"rejected", ie.CauseRequestRejected, nil, false, http.StatusInternalServerError},
+		{"timeout", 0, context.DeadlineExceeded, false, http.StatusInternalServerError},
+		{"missing UPF", 0, nil, true, http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm, upfs := quotaChargingSession(t, 1)
+			if tc.missingUPF {
+				require.True(t, smf_context.RemoveUPFNodeByNodeID(upfs[0].NodeID))
+			}
+			// The session already has a buffered report. A failed query must
+			// not send that report as the reauthorization update.
+			sm.ChargingInfo[1].ChargingMethod = models.Chf_ConvCharging_QuotaManagementIndicator_OFFLINE_CHARGING
+			updates := make(chan struct{}, 2)
+			chf := chargingReleaseOrderServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				updates <- struct{}{}
+				w.Header().Set("Content-Type", "application/json")
+				if _, err := w.Write([]byte(`{}`)); err != nil {
+					t.Error(err)
+				}
+			})
+			sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, chf.URL)
+			client := &modIndPFCPClient{
+				cause: tc.cause, err: tc.err, requests: make(chan *message.SessionModificationRequest, 1),
+			}
+			p.SetActivePFCPClient(client)
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/notify", nil)
+			p.HandleChargingNotification(c, models.Chf_ConvCharging_ChargingNotifyRequest{
+				NotificationType:       models.Chf_ConvCharging_NotificationType_REAUTHORIZATION,
+				ReauthorizationDetails: []models.Chf_ConvCharging_ReauthorizationDetails{{RatingGroup: 10}},
+			}, sm.Ref)
+			c.Writer.WriteHeaderNow()
+
+			if tc.missingUPF {
+				require.Empty(t, client.requests)
+			} else {
+				require.Len(t, client.requests, 1)
+				query := (<-client.requests).QueryURR
+				require.Len(t, query, 1)
+				id, err := query[0].URRID()
+				require.NoError(t, err)
+				require.Equal(t, uint32(1), id)
+			}
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			if tc.status == http.StatusNoContent {
+				require.Len(t, updates, 1)
+				require.Empty(t, sm.UrrReports)
+				require.Empty(t, rec.Body.Bytes())
+				return
+			}
+			require.Empty(t, updates)
+			require.Len(t, sm.UrrReports, 1)
+			require.Equal(t, "application/problem+json", rec.Header().Get("Content-Type"))
+			var problem models.ProblemDetails
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &problem))
+			require.Equal(t, int32(tc.status), problem.Status)
+			require.Equal(t, "SYSTEM_FAILURE", problem.Cause)
+		})
+	}
+}
 
 func TestSMPolicyUpdateNotifyReportsPFCPResult(t *testing.T) {
 	for _, tc := range []struct {

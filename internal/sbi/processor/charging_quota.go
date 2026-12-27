@@ -229,7 +229,10 @@ func (p *Processor) startChargingReportTimer(
 			return
 		}
 		if upf := smf_context.GetUpfById(upfID); upf != nil {
-			p.QueryReport(sm, upf, []*smf_context.URR{urr}, models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT)
+			err := p.QueryReport(sm, upf, []*smf_context.URR{urr}, models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT)
+			if err != nil {
+				logger.ChargingLog.Errorf("Volume limit usage query failed for UPF %s: %v", upfID, err)
+			}
 			if immediate {
 				p.ReportUsageAndUpdateQuota(sm)
 			}

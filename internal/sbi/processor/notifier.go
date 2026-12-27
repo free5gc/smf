@@ -33,6 +33,7 @@ func (p *Processor) HandleChargingNotification(
 		return
 	}
 	c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+	c.Header("Content-Type", "application/problem+json")
 	c.JSON(int(problemDetails.Status), problemDetails)
 }
 
@@ -71,13 +72,19 @@ func (p *Processor) chargingNotificationProcedure(
 				}
 			}
 		}
+		// TS 32.291, 5.2.2.5 and 6.1.7.3: report failure if the required
+		// usage query fails. Keep any reports already collected for later.
 		for upfId, urrList := range upfUrrMap {
 			upf := smf_context.GetUpfById(upfId)
 			if upf == nil {
-				logger.ChargingLog.Warnf("Cound not find upf %s", upfId)
-				continue
+				logger.ChargingLog.Errorf("UPF %s not found for reauthorization", upfId)
+				return openapi.ProblemDetailsSystemFailure("UPF unavailable for charging reauthorization")
 			}
-			p.QueryReport(smContext, upf, urrList, models.Chf_ConvCharging_TriggerType_FORCED_REAUTHORISATION)
+			err := p.QueryReport(smContext, upf, urrList, models.Chf_ConvCharging_TriggerType_FORCED_REAUTHORISATION)
+			if err != nil {
+				logger.ChargingLog.Errorf("Reauthorization usage query failed for UPF %s: %v", upfId, err)
+				return openapi.ProblemDetailsSystemFailure("Usage query failed during charging reauthorization")
+			}
 		}
 		p.ReportUsageAndUpdateQuota(smContext)
 	} else {
