@@ -18,18 +18,23 @@ import (
 	"github.com/free5gc/smf/internal/util"
 )
 
+// bsfRequestTimeout bounds the query to the BSF, so that the SMF falls back to the NRF when the BSF does not
+// answer. The AMF waits 10 s for a PDU session, and the PCF may wait for the BSF twice in that time: to remove
+// the binding of an old session with the same ID and to register the new one.
+const bsfRequestTimeout = 2 * time.Second
+
 type nbsfService struct {
 	consumer *Consumer
 
-	httpClientMu sync.RWMutex
+	httpClientMu sync.Mutex
 	httpClient   *http.Client
 }
 
 func (s *nbsfService) getHTTPClient() *http.Client {
-	s.httpClientMu.RLock()
-	defer s.httpClientMu.RUnlock()
+	s.httpClientMu.Lock()
+	defer s.httpClientMu.Unlock()
 	if s.httpClient == nil {
-		s.httpClient = &http.Client{Transport: &http.Transport{
+		s.httpClient = &http.Client{Timeout: bsfRequestTimeout, Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			ForceAttemptHTTP2:     true,
