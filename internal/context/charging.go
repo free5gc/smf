@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 )
 
 type ChargingLevel uint8
@@ -269,6 +270,9 @@ type ChargingInfo struct {
 	ChargingLevel          ChargingLevel
 	RatingGroup            int32
 	UpfId                  string
+	// QuotaReportingTriggers holds the CHF preferences even when the current
+	// grant or UPF capabilities do not allow a trigger to be provisioned.
+	QuotaReportingTriggers pfcptype.ReportingTrigger
 	// QuotaResultCode keeps a per-rating-group CHF failure (RATING_FAILED,
 	// END_USER_SERVICE_DENIED) until a later grant succeeds; no credit is requested for
 	// such a group outside regular usage reporting.

@@ -2,7 +2,7 @@ package context
 
 import (
 	"fmt"
-	"net"
+	"net/netip"
 
 	"github.com/pkg/errors"
 
@@ -230,6 +230,18 @@ func portRangeToString(p *flowdesc.PortRange) string {
 	return fmt.Sprintf("%d-%d", p.Start, p.End)
 }
 
+// NAS address components include a mask even when an IPFilterRule names one host.
+func nasPacketFilterAddress(address string) (string, error) {
+	if host, err := netip.ParseAddr(address); err == nil {
+		return netip.PrefixFrom(host, host.BitLen()).String(), nil
+	}
+	prefix, err := netip.ParsePrefix(address)
+	if err != nil {
+		return "", fmt.Errorf("parse IP fail: %w", err)
+	}
+	return prefix.String(), nil
+}
+
 func createNasPacketFilter(
 	pfInfo *models.Pcf_SMPolCtrl_FlowInformation,
 	smCtx *SMContext,
@@ -267,18 +279,20 @@ func createNasPacketFilter(
 	contents.TosTrafficClass = pfInfo.TosTrafficClass
 
 	if ipFilterRule.Dst != "assigned" {
-		if _, _, errParseCIDR := net.ParseCIDR(ipFilterRule.Dst); errParseCIDR != nil {
-			return nil, fmt.Errorf("parse IP fail: %s", errParseCIDR)
+		address, err := nasPacketFilterAddress(ipFilterRule.Dst)
+		if err != nil {
+			return nil, err
 		}
-		contents.LocalAddr = ipFilterRule.Dst
+		contents.LocalAddr = address
 	}
 	contents.LocalPortRange = portRangeToString(dstP)
 
 	if ipFilterRule.Src != "any" {
-		if _, _, errParseCIDR := net.ParseCIDR(ipFilterRule.Src); errParseCIDR != nil {
-			return nil, fmt.Errorf("parse IP fail: %s", errParseCIDR)
+		address, err := nasPacketFilterAddress(ipFilterRule.Src)
+		if err != nil {
+			return nil, err
 		}
-		contents.RemoteAddr = ipFilterRule.Src
+		contents.RemoteAddr = address
 	}
 	contents.RemotePortRange = portRangeToString(srcP)
 

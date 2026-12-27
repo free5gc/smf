@@ -79,15 +79,20 @@ func newModIndTestEnv(t *testing.T) *modIndTestEnv {
 	}))
 	upf := smf_context.NewUPF(&pfcptype.NodeID{
 		NodeIdType: pfcptype.NodeIdTypeIpv4Address, IP: net.ParseIP("192.0.2.57").To4(),
-	}, nil)
+	}, []*factory.InterfaceUpfInfoItem{{
+		InterfaceType:    models.Nrf_NFMgmt_UPInterfaceType_N3,
+		Endpoints:        []string{"192.0.2.57"},
+		NetworkInstances: []string{modIndTestDNN},
+	}})
 	upf.EstablishAssociation(context.Background())
 	t.Cleanup(upf.CancelAssociation)
 
 	sm := smf_context.NewSMContext("imsi-208930000000257", 5)
 	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
 	sm.Smf_PDUSess_SmContextCreateData = &models.Smf_PDUSess_SmContextCreateData{
-		Supi: "imsi-208930000000257", PduSessionId: 5,
+		Supi: "imsi-208930000000257", PduSessionId: 5, Dnn: modIndTestDNN,
 	}
+	sm.SelectedPDUSessionType = 1 // IPv4
 	sm.PFCPContext["192.0.2.57"] = &smf_context.PFCPSessionContext{LocalSEID: 1, RemoteSEID: 2}
 	sm.LocalULTeid, sm.LocalULTeidForSplitPDUSession = 0x101, 0x102
 	sm.Tunnel.DataPathPool[1] = modIndTestDataPath(upf, 1, 255, 1, smf_context.RULE_CREATE)
@@ -146,16 +151,23 @@ func (e *modIndTestEnv) sendModifyIndication(
 	t.Helper()
 	buf, err := ngapie.MarshalBinary(transfer)
 	require.NoError(t, err)
+	return e.sendN2SMInfo(t, models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND, buf)
+}
+
+func (e *modIndTestEnv) sendN2SMInfo(
+	t *testing.T, infoType models.Smf_PDUSess_N2SmInfoType, buf []byte,
+) *httptest.ResponseRecorder {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
 	require.NotPanics(t, func() {
 		e.p.HandlePDUSessionSMContextUpdate(c, models.UpdateSmContextRequestBody{
 			JsonData: &models.Smf_PDUSess_SmContextUpdateData{
-				N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND,
-				N2SmInfo:     &models.RefToBinaryData{ContentId: "ModIndN2SmInfo"},
+				N2SmInfoType: infoType,
+				N2SmInfo:     &models.RefToBinaryData{ContentId: "N2SMInfo"},
 			},
-			BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "ModIndN2SmInfo", Content: buf},
+			BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "N2SMInfo", Content: buf},
 		}, e.sm.Ref)
 	})
 	return rec

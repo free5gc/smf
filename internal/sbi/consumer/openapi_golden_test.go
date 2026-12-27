@@ -98,7 +98,7 @@ func TestGoldenN1N2MessageTransferRequestMultipart(t *testing.T) {
 			// golden bytes of BuildPDUSessionResourceModifyConfirmTransfer
 			// (internal/context/ngap_build_internal_test.go)
 			BinaryDataN2Information: &multipart.RelatedContent{ContentID: "N2SmInformation", Content: []byte{
-				0x00, 0x00, 0x40, 0x3e, 0xc0, 0xa8, 0xb3, 0x01, 0x00, 0x00, 0x01, 0x03,
+				0x00, 0x00, 0x40, 0x3e, 0x7f, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x03,
 			}},
 		}
 	}
@@ -117,7 +117,7 @@ func TestGoldenN1N2MessageTransferRequestMultipart(t *testing.T) {
 		"Content-Id: N2SmInformation",
 		"Content-Type: application/vnd.3gpp.ngap",
 		"",
-		"\x00\x00\x40\x3e\xc0\xa8\xb3\x01\x00\x00\x01\x03",
+		"\x00\x00\x40\x3e\x7f\x00\x00\x08\x00\x00\x01\x03",
 		"--BOUNDARY--",
 		"",
 	}, "\r\n")
