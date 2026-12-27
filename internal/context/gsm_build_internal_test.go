@@ -39,9 +39,7 @@ func newGSMTestContext() *SMContext {
 		SelectedSessionRuleID:        testSessRuleID,
 		defRuleID:                    1,
 		QoSRuleIDGenerator:           idgenerator.NewGenerator(2, 255), // 1 is taken by defRuleID
-		PacketFilterIDGenerator:      idgenerator.NewGenerator(1, 255),
 		PCCRuleIDToQoSRuleID:         map[string]uint8{},
-		PacketFilterIDToNASPFID:      map[string]uint8{},
 	}
 }
 
@@ -442,15 +440,11 @@ func TestNASPacketFiltersAcceptHostAddresses(t *testing.T) {
 		{"wildcard addresses", "any", "assigned", "any", "assigned"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sm := &SMContext{
-				PacketFilterIDGenerator: idgenerator.NewGenerator(1, 255),
-				PacketFilterIDToNASPFID: make(map[string]uint8),
-			}
 			filters, err := BuildNASPacketFiltersFromFlowInformation(&models.Pcf_SMPolCtrl_FlowInformation{
 				FlowDescription: fmt.Sprintf("permit out 17 from %s 5201 to %s", tc.remote, tc.local),
 				FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_DOWNLINK,
 				PackFiltId:      "filter-1",
-			}, sm)
+			})
 			require.NoError(t, err)
 			require.Len(t, filters, 1)
 			require.Equal(t, tc.expectedRemote, filters[0].Contents.RemoteAddr)
@@ -476,4 +470,31 @@ func TestNASQoSFlowDescriptionAcceptsDecimalRates(t *testing.T) {
 	descriptions := nasie.QosFlowDescs{Descs: []nasie.QosFlowDesc{description}}
 	_, err = descriptions.MarshalBinary()
 	require.NoError(t, err)
+}
+
+// TS 24.501 9.11.4.13: a packet filter identifier has 4 bits and identifies a packet filter in its QoS
+// rule, so the number of QoS rules a PDU session has had does not matter.
+func TestNASQoSRulePacketFilterIDs(t *testing.T) {
+	build := func(filters int) (*nasie.QosRule, error) {
+		pcc := &models.Pcf_SMPolCtrl_PccRule{PccRuleId: "rule"}
+		for i := range filters {
+			pcc.FlowInfos = append(pcc.FlowInfos, models.Pcf_SMPolCtrl_FlowInformation{
+				FlowDescription: fmt.Sprintf("permit out 17 from 192.0.2.10 %d to assigned", 5000+i),
+				FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_BIDIRECTIONAL,
+			})
+		}
+		return NewPCCRule(pcc).BuildNasQoSRule(nasie.OpCode_CreateNewQosRule)
+	}
+	for range 200 {
+		rule, err := build(2)
+		require.NoError(t, err)
+		require.Len(t, rule.PktFilterList, 2)
+		require.EqualValues(t, 1, rule.PktFilterList[0].Id)
+		require.EqualValues(t, 2, rule.PktFilterList[1].Id)
+	}
+	rule, err := build(15)
+	require.NoError(t, err)
+	require.EqualValues(t, 15, rule.PktFilterList[14].Id)
+	_, err = build(16)
+	require.ErrorContains(t, err, "16 packet filters")
 }

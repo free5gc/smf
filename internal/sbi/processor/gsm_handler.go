@@ -227,7 +227,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 		}
 
 		// build nas QoS Rule
-		rule, err := pccRule.BuildNasQoSRule(smCtx, opCode)
+		rule, err := pccRule.BuildNasQoSRule(opCode)
 		if err != nil {
 			return nil, err
 		}

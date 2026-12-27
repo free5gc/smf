@@ -210,7 +210,7 @@ func (p *Processor) requestPolicyAllocation(sm *smf_context.SMContext, allocatio
 			allocation.NewNasRuleIDs[id] = nasID
 			operation = nasie.OpCode_CreateNewQosRule
 		}
-		nasRule, err := rule.BuildNasQoSRule(sm, operation)
+		nasRule, err := rule.BuildNasQoSRule(operation)
 		if err != nil {
 			return fmt.Errorf("build NAS QoS rule %s: %w", id, err)
 		}

@@ -196,11 +196,9 @@ type SMContext struct {
 	PendingPolicyAllocation *PolicyAllocation
 	defRuleID               uint8
 	QoSRuleIDGenerator      *idgenerator.IDGenerator
-	PacketFilterIDGenerator *idgenerator.IDGenerator
 	QFIGenerator            *idgenerator.IDGenerator
 	PCCRuleIDToQoSRuleID    map[string]uint8
 	qosDataToQFI            map[string]uint8
-	PacketFilterIDToNASPFID map[string]uint8
 	AMBRQerMap              map[uuid.UUID]uint32
 	QerUpfMap               map[string]uint32
 	AdditionalQosFlows      map[uint8]*QoSFlow // Key: qfi
@@ -342,10 +340,8 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
 		smContext.defRuleID = uint8(defRuleID)
 	}
 
-	smContext.PacketFilterIDGenerator = idgenerator.NewGenerator(1, 255)
 	smContext.QFIGenerator = idgenerator.NewGenerator(2, 63) // 1 always reserve for default Qos
 	smContext.PCCRuleIDToQoSRuleID = make(map[string]uint8)
-	smContext.PacketFilterIDToNASPFID = make(map[string]uint8)
 	smContext.qosDataToQFI = make(map[string]uint8)
 	smContext.AMBRQerMap = make(map[uuid.UUID]uint32)
 	smContext.QerUpfMap = make(map[string]uint32)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1136,4 +1137,53 @@ func TestReturnedPolicyWaitsForPendingAllocation(t *testing.T) {
 			t.Fatal("each confirmed allocation must have its own report")
 		}
 	}
+}
+
+// A PCC rule with more packet filters than a QoS rule holds (TS 24.501
+// 9.11.4.13) is reported to the PCF: the UE cannot be told all of them.
+func TestPolicyAllocationReportsTooManyPacketFilters(t *testing.T) {
+	const id, qosID = "PccRuleId-3", "QosId-3"
+	p, sm, transfers, reports := startPolicyAllocationTimerTest(t, time.Hour)
+	<-transfers
+	receivePolicyAllocationN2(t, p, sm)
+	receivePolicyAllocationN1(t, p, sm, false, 0)
+	<-reports
+
+	decision := ueQosModTestDecision()
+	rule, qos := decision.PccRules["PccRuleId-2"], decision.QosDecs[ueQosModTestQosID]
+	rule.PccRuleId, rule.RefQosData, rule.RefChgData = id, []string{qosID}, nil
+	qos.QosId = qosID
+	rule.FlowInfos = nil
+	for port := range 16 {
+		rule.FlowInfos = append(rule.FlowInfos, models.Pcf_SMPolCtrl_FlowInformation{
+			FlowDescription: fmt.Sprintf("permit out 17 from 192.0.2.203 %d to assigned", 5000+port),
+			FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_BIDIRECTIONAL,
+		})
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/update", nil)
+	p.HandleSMPolicyUpdateNotify(c, models.Pcf_SMPolCtrl_SmPolicyNotification{
+		SmPolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{
+			PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{id: rule},
+			QosDecs:  map[string]*models.Pcf_SMPolCtrl_QosData{qosID: qos},
+			LastReqRuleData: []models.Pcf_SMPolCtrl_RequestedRuleData{{
+				RefPccRuleIds: []string{id},
+				ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+					models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO,
+				},
+			}},
+		},
+	}, sm.Ref)
+	select {
+	case report := <-reports:
+		require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+			PccRuleIds: []string{id}, RuleStatus: models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+		}}, report.RuleReports)
+	case <-time.After(time.Second):
+		t.Fatal("no PCC rule report")
+	}
+	require.Empty(t, transfers, "a command the UE cannot decode was sent")
+	require.NotContains(t, sm.PCCRules, id)
 }

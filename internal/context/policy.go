@@ -195,9 +195,10 @@ func (r *PCCRule) AddDataPathForwardingParametersOnDcTunnel(c *SMContext,
 	}
 }
 
-func (r *PCCRule) BuildNasQoSRule(smCtx *SMContext,
-	opCode nasie.QosRuleOpCode,
-) (*nasie.QosRule, error) {
+// maxPacketFiltersPerQoSRule is what the 4-bit number of packet filters of a QoS rule holds (TS 24.501 9.11.4.13).
+const maxPacketFiltersPerQoSRule = 15
+
+func (r *PCCRule) BuildNasQoSRule(opCode nasie.QosRuleOpCode) (*nasie.QosRule, error) {
 	rule := nasie.QosRule{}
 	rule.OpCode = opCode
 	rule.Precedence = uint8(r.Precedence)
@@ -208,12 +209,19 @@ func (r *PCCRule) BuildNasQoSRule(smCtx *SMContext,
 	}
 	pfList := make([]nasie.PacketFilter, 0)
 	for _, flowInfo := range r.FlowInfos {
-		if pfs, err := BuildNASPacketFiltersFromFlowInformation(&flowInfo, smCtx); err != nil {
+		if pfs, err := BuildNASPacketFiltersFromFlowInformation(&flowInfo); err != nil {
 			logger.CtxLog.Warnf("BuildNasQoSRule: Build packet filter fail: %s\n", err)
 			continue
 		} else {
 			pfList = append(pfList, pfs...)
 		}
+	}
+	if len(pfList) > maxPacketFiltersPerQoSRule {
+		return nil, fmt.Errorf("PCC rule %s has %d packet filters, a QoS rule holds at most %d",
+			r.PccRuleId, len(pfList), maxPacketFiltersPerQoSRule)
+	}
+	for i := range pfList {
+		pfList[i].Id = uint8(i + 1) // It identifies the packet filter in this QoS rule only.
 	}
 	rule.PktFilterList = pfList
 
@@ -244,19 +252,11 @@ func nasPacketFilterAddress(address string) (string, error) {
 
 func createNasPacketFilter(
 	pfInfo *models.Pcf_SMPolCtrl_FlowInformation,
-	smCtx *SMContext,
 	ipFilterRule *flowdesc.IPFilterRule,
 	srcP *flowdesc.PortRange,
 	dstP *flowdesc.PortRange,
 ) (*nasie.PacketFilter, error) {
 	pf := new(nasie.PacketFilter)
-
-	pfId, errAllocate := smCtx.PacketFilterIDGenerator.Allocate()
-	if errAllocate != nil {
-		return nil, errAllocate
-	}
-	pf.Id = uint8(pfId)
-	smCtx.PacketFilterIDToNASPFID[pfInfo.PackFiltId] = uint8(pfId)
 
 	switch pfInfo.FlowDirection {
 	case models.Pcf_SMPolCtrl_FlowDirectionRm_DOWNLINK:
@@ -305,8 +305,8 @@ func createNasPacketFilter(
 	return pf, nil
 }
 
-func BuildNASPacketFiltersFromFlowInformation(pfInfo *models.Pcf_SMPolCtrl_FlowInformation,
-	smCtx *SMContext,
+func BuildNASPacketFiltersFromFlowInformation(
+	pfInfo *models.Pcf_SMPolCtrl_FlowInformation,
 ) ([]nasie.PacketFilter, error) {
 	var pfList []nasie.PacketFilter
 
@@ -326,7 +326,7 @@ func BuildNASPacketFiltersFromFlowInformation(pfInfo *models.Pcf_SMPolCtrl_FlowI
 	case srcPLen > 0 && dstPLen > 0:
 		for _, srcP := range ipFilterRule.SrcPorts {
 			for _, dstP := range ipFilterRule.DstPorts {
-				pf, err := createNasPacketFilter(pfInfo, smCtx, ipFilterRule, &srcP, &dstP)
+				pf, err := createNasPacketFilter(pfInfo, ipFilterRule, &srcP, &dstP)
 				if err != nil {
 					return nil, errors.Wrap(err, "create packet filter fail")
 				}
@@ -335,7 +335,7 @@ func BuildNASPacketFiltersFromFlowInformation(pfInfo *models.Pcf_SMPolCtrl_FlowI
 		}
 	case srcPLen == 0 && dstPLen > 0:
 		for _, dstP := range ipFilterRule.DstPorts {
-			pf, err := createNasPacketFilter(pfInfo, smCtx, ipFilterRule, nil, &dstP)
+			pf, err := createNasPacketFilter(pfInfo, ipFilterRule, nil, &dstP)
 			if err != nil {
 				return nil, errors.Wrap(err, "create packet filter fail")
 			}
@@ -343,14 +343,14 @@ func BuildNASPacketFiltersFromFlowInformation(pfInfo *models.Pcf_SMPolCtrl_FlowI
 		}
 	case srcPLen > 0 && dstPLen == 0:
 		for _, srcP := range ipFilterRule.SrcPorts {
-			pf, err := createNasPacketFilter(pfInfo, smCtx, ipFilterRule, &srcP, nil)
+			pf, err := createNasPacketFilter(pfInfo, ipFilterRule, &srcP, nil)
 			if err != nil {
 				return nil, errors.Wrap(err, "create packet filter fail")
 			}
 			pfList = append(pfList, *pf)
 		}
 	case srcPLen == 0 && dstPLen == 0:
-		pf, err := createNasPacketFilter(pfInfo, smCtx, ipFilterRule, nil, nil)
+		pf, err := createNasPacketFilter(pfInfo, ipFilterRule, nil, nil)
 		if err != nil {
 			return nil, errors.Wrap(err, "create packet filter fail")
 		}
