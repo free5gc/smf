@@ -9,6 +9,7 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/pkg/factory"
 )
 
 func newTIPolicyContext(t testing.TB) *smf_context.SMContext {
@@ -281,4 +282,59 @@ func TestTIDefaultIndicationUsesSessionQFI(t *testing.T) {
 		qfi := sm.AssignQFI(string(rune('a' + i)))
 		require.NotEqual(t, uint8(7), qfi, "default QFI must stay reserved")
 	}
+}
+
+func TestRouteInfoFailurePreservesInstalledRoute(t *testing.T) {
+	sm := newTIPolicyContext(t)
+	installDefault(t, sm)
+	old := factory.UERoutingConfig
+	t.Cleanup(func() { factory.UERoutingConfig = old })
+	factory.UERoutingConfig = &factory.RoutingConfig{RouteProf: map[factory.RouteProfID]factory.RouteProfile{
+		"edge": {ForwardingPolicyID: "edge-policy"},
+	}}
+
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules:      map[string]*models.Pcf_SMPolCtrl_PccRule{"ti": tiPCC("ti", "", "tc", 10)},
+		TraffContDecs: map[string]*models.Pcf_SMPolCtrl_TrafficControlData{},
+	}
+	profile := models.RouteToLocation{Dnai: "mec", RouteProfId: "edge"}
+	direct := models.RouteToLocation{Dnai: "mec", RouteInfo: &models.RouteInformation{
+		Ipv4Addr: "192.0.2.10", PortNumber: 5000,
+	}}
+	apply := func(routes ...models.RouteToLocation) error {
+		decision.TraffContDecs["tc"] = &models.Pcf_SMPolCtrl_TrafficControlData{TcId: "tc", RouteToLocs: routes}
+		return sm.ApplyPccRules(decision)
+	}
+	// TS 29.512 V17.11.0 clauses 4.2.6.2.6.2 and 4.2.3.16: report the failed rule and retain an active one.
+	checkFailure := func(err error, status models.Pcf_SMPolCtrl_RuleStatus) {
+		t.Helper()
+		var failure *smf_context.PccRuleError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+			PccRuleIds: []string{"ti"}, RuleStatus: status,
+			FailureCode: models.Pcf_SMPolCtrl_FailureCode_DNAI_STEERING_ERROR,
+		}}, failure.RuleReports)
+	}
+	checkFailure(apply(direct), models.Pcf_SMPolCtrl_RuleStatus_INACTIVE)
+	require.NotContains(t, sm.PCCRules, "ti")
+	combined := profile
+	combined.RouteInfo = direct.RouteInfo
+	checkFailure(apply(combined), models.Pcf_SMPolCtrl_RuleStatus_INACTIVE)
+	require.NoError(t, apply(profile))
+	path := sm.PCCRules["ti"].Datapath
+	decision.PccRules = nil
+	checkFailure(apply(profile, direct), models.Pcf_SMPolCtrl_RuleStatus_ACTIVE)
+	// A traffic control update alone can reject a modification while an independent
+	// rule in the same notification succeeds (TS 29.512 V17.11.0 clause 4.2.3.16).
+	decision.PccRules = map[string]*models.Pcf_SMPolCtrl_PccRule{"other": tiPCC("other", "", "", 11)}
+	decision.PccRules["other"].FlowInfos[0].FlowDescription = "permit out ip from 192.0.2.1/32 to assigned"
+	var failure *smf_context.PccRuleError
+	err := sm.ApplyPccRuleUpdate(decision)
+	checkFailure(err, models.Pcf_SMPolCtrl_RuleStatus_ACTIVE)
+	require.ErrorAs(t, err, &failure)
+	require.True(t, failure.Partial)
+	require.Contains(t, sm.PCCRules, "other")
+	require.Same(t, path, sm.PCCRules["ti"].Datapath)
+	require.Equal(t, []models.RouteToLocation{profile}, sm.TrafficControlDatas["tc"].RouteToLocs)
+	require.Equal(t, "edge-policy", path.FirstDPNode.UpLinkTunnel.PDR.FAR.ForwardingParameters.ForwardingPolicyID)
 }

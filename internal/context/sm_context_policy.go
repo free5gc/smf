@@ -90,6 +90,16 @@ func (c *SMContext) RemoveQosFlow(qfi uint8) {
 // *PccRuleError. The PCC rules and QoS data that decision removes are removed in any case: the
 // removal of a PCC rule shall never fail.
 func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) error {
+	return c.applyPccRules(decision, false)
+}
+
+// ApplyPccRuleUpdate allows independent rules to proceed when an update includes
+// unsupported routes. Initial installation and rollback still use ApplyPccRules.
+func (c *SMContext) ApplyPccRuleUpdate(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) error {
+	return c.applyPccRules(decision, true)
+}
+
+func (c *SMContext) applyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecision, update bool) error {
 	if decision == nil {
 		return fmt.Errorf("SmPolicyDecision is nil")
 	}
@@ -109,6 +119,7 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	undo := newPccRuleUndo(c)
 	// PCC rules modified because the data they refer to changed, not provisioned in decision
 	var modifiedRules []string
+	var rejected PccRuleError
 	// fail reports the PCC rules of decision not enforced because the PCC rule id failed, once
 	// the SM context is restored.
 	fail := func(id string, code models.Pcf_SMPolCtrl_FailureCode, err error) error {
@@ -132,8 +143,41 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	pduRulesToProcess := make(map[string]*PCCRule)
 	flowRulesToProcess := make(map[string]*PCCRule)
 
+	// Unchanged rules and rejected modifications retain their installed data.
+	keepRule := func(id string, pcc *PCCRule) {
+		finalPccRules[id] = pcc
+		if key := pcc.RefTcDataID(); key != "" {
+			finalTcDatas[key] = c.TrafficControlDatas[key]
+		}
+		if key := pcc.RefQosDataID(); key != "" {
+			finalQosDatas[key] = c.QosDatas[key]
+		}
+		if key := pcc.RefChgDataID(); key != "" {
+			finalChgDatas[key] = c.ChargingData[key]
+		}
+	}
+
 	// Helper function: queue rules to be processed in Pass 1 or Pass 2
 	queueRule := func(id string, pcc *PCCRule) error {
+		// TS 29.512 V17.11.0 clauses 4.2.3.16, 4.2.4.15 and 4.2.6.2.6.2:
+		// reject unsupported routes before assigning QFIs or retiring working paths.
+		if err := c.checkPccRoute(decision, pcc); err != nil {
+			if !update {
+				return fail(id, models.Pcf_SMPolCtrl_FailureCode_DNAI_STEERING_ERROR, err)
+			}
+			status := models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
+			if old := c.PCCRules[id]; old != nil {
+				keepRule(id, old)
+				status = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
+			}
+			rejected.err = err
+			rejected.RuleReports = append(rejected.RuleReports, models.Pcf_SMPolCtrl_RuleReport{
+				PccRuleIds: []string{id}, RuleStatus: status,
+				FailureCode: models.Pcf_SMPolCtrl_FailureCode_DNAI_STEERING_ERROR,
+			})
+			return nil
+		}
+
 		chgLevel, err := pcc.IdentifyChargingLevel()
 		if err != nil {
 			return fail(id, flowInfoFailureCode(pcc), err)
@@ -180,18 +224,12 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 				return err
 			}
 		} else {
-			// rule is not changed, keep using the old one
-			finalPccRules[id] = pcc
-			if tcID != "" {
-				finalTcDatas[tcID] = tgtTcData
-			}
-			if qosID != "" {
-				finalQosDatas[qosID] = tgtQosData
-			}
-			if chgID != "" {
-				finalChgDatas[chgID] = tgtChgData
-			}
+			keepRule(id, pcc)
 		}
+	}
+
+	if rejected.err != nil && len(pduRulesToProcess)+len(flowRulesToProcess) == 0 {
+		return &rejected
 	}
 
 	// 1.3 The QoS flow, the QFI and the flow information or PFD of each rule to process
@@ -299,7 +337,14 @@ func (c *SMContext) ApplyPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	c.TrafficControlDatas = finalTcDatas
 	c.QosDatas = finalQosDatas
 	c.ChargingData = finalChgDatas
-	return c.refreshULCLQoSBindings()
+	if err := c.refreshULCLQoSBindings(); err != nil {
+		return err
+	}
+	if rejected.err != nil {
+		rejected.Partial = true
+		return &rejected
+	}
+	return nil
 }
 
 // ApplyDcPccRulesOnDcTunnel installs only the indicated QFIs for RAN-initiated
