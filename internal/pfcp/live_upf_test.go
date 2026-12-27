@@ -1,3 +1,4 @@
+//nolint:testpackage // The live test reuses the internal PFCP server test helper.
 package pfcp
 
 import (
@@ -16,25 +17,32 @@ func TestLiveUPFUnexpectedResponse(t *testing.T) {
 	if target == "" {
 		t.Skip("set PFCP_LIVE_UPF")
 	}
-	upf, err := net.ResolveUDPAddr("udp", target)
-	if err != nil {
-		t.Fatal(err)
+	upf, resolveErr := net.ResolveUDPAddr("udp", target)
+	if resolveErr != nil {
+		t.Fatal(resolveErr)
 	}
-	proxy, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: 0})
-	if err != nil {
-		t.Fatal(err)
+	proxy, listenErr := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: 0})
+	if listenErr != nil {
+		t.Fatal(listenErr)
 	}
-	defer proxy.Close()
+	defer func() {
+		if closeErr := proxy.Close(); closeErr != nil {
+			t.Errorf("close proxy: %v", closeErr)
+		}
+	}()
 	s, _ := startTestPfcpServer(t)
 	s.retransTimeout = time.Second
 	s.maxRetrans = 2
 	done := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 4096)
-		proxy.SetReadDeadline(time.Now().Add(4 * time.Second))
-		n, smfAddr, err := proxy.ReadFromUDP(buf)
-		if err != nil {
-			done <- err
+		if deadlineErr := proxy.SetReadDeadline(time.Now().Add(4 * time.Second)); deadlineErr != nil {
+			done <- deadlineErr
+			return
+		}
+		n, smfAddr, readErr := proxy.ReadFromUDP(buf)
+		if readErr != nil {
+			done <- readErr
 			return
 		}
 		request, err := message.Parse(buf[:n])
@@ -59,13 +67,13 @@ func TestLiveUPFUnexpectedResponse(t *testing.T) {
 			done <- fmt.Errorf("response from %v", from)
 			return
 		}
-		real, err := message.Parse(buf[:n])
+		upfResponse, err := message.Parse(buf[:n])
 		if err != nil {
 			done <- err
 			return
 		}
-		if _, ok := real.(*message.HeartbeatResponse); !ok || real.Sequence() != request.Sequence() {
-			done <- fmt.Errorf("UPF response %T sequence %d", real, real.Sequence())
+		if _, ok := upfResponse.(*message.HeartbeatResponse); !ok || upfResponse.Sequence() != request.Sequence() {
+			done <- fmt.Errorf("UPF response %T sequence %d", upfResponse, upfResponse.Sequence())
 			return
 		}
 		actual := append([]byte(nil), buf[:n]...)
@@ -92,8 +100,8 @@ func TestLiveUPFUnexpectedResponse(t *testing.T) {
 	if response == nil {
 		t.Fatal("nil UPF response")
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	if proxyErr := <-done; proxyErr != nil {
+		t.Fatal(proxyErr)
 	}
 	t.Logf("PASS genuine UPF Heartbeat Response seq=%d after injected wrong response", response.Sequence())
 }
