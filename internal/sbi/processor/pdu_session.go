@@ -504,6 +504,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		switch m := gsmMessage.(type) {
 		case *message.PDUSessRelReq:
+			// TS 24.501 6.3.3.5 c): ignore a colliding Release Request for
+			// this session. Keep the original PTI and T3592 retry budget.
+			if smContext.State() == smf_context.InActivePending && int32(m.PDUSessId) == smContext.PDUSessionID {
+				break
+			}
 			smContext.CheckState(smf_context.Active)
 			// Wait till the state becomes Active again
 			// TODO: implement sleep wait in concurrent architecture
@@ -1640,6 +1645,7 @@ func (p *Processor) refuseUnknownPTI(c *gin.Context, smContext *smf_context.SMCo
 	c.Render(http.StatusForbidden, openapi.MultipartRelatedRender{Data: errResponse})
 }
 
+// The caller holds SMLock until the new T3592 has been installed.
 func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMContext, nasPdu []byte) {
 	n1n2Request := models.N1N2MessageTransferRequestBody{}
 	n1n2Request.JsonData = &models.Amf_Comm_N1N2MessageTransferReqData{
@@ -1650,10 +1656,7 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 		},
 	}
 	n1n2Request.BinaryDataN1Message = related("GSM_NAS", nasPdu)
-	if smContext.T3592 != nil {
-		smContext.T3592.Stop()
-		smContext.T3592 = nil
-	}
+	smContext.StopT3592()
 
 	// Start T3592
 	t3592 := factory.SmfConfig.Configuration.T3592
@@ -1665,13 +1668,19 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 			return
 		}
 
-		smContext.T3592 = smf_context.NewTimer(t3592.ExpireTime, t3592.MaxRetryTimes, func(expireTimes int32) {
-			// The retry callback runs in its own goroutine. Every return path
-			// must release the SM-context lock: a failed retransmission used to
-			// return with SMLock held, which wedged the SM context (and every
-			// later N1/N2 message for it) until the SMF was restarted.
+		// Stop cannot recall a tick already waiting for SMLock. Check the
+		// timer captured by both callbacks only after acquiring the lock.
+		var timer *smf_context.Timer
+		onTimeout := func(final bool) {
 			smContext.SMLock.Lock()
 			defer smContext.SMLock.Unlock()
+			if smContext.T3592 != timer {
+				return
+			}
+			if final {
+				p.handleT3592Expiry(smContext)
+				return
+			}
 
 			rspData, errMsgTransfer := p.Consumer().
 				N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
@@ -1687,18 +1696,19 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 			if rspData.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
 				smContext.Log.Warnf("%v", rspData.Cause)
 			}
-		}, func() { p.handleT3592Expiry(smContext) })
+		}
+		timer = smf_context.NewTimer(t3592.ExpireTime, t3592.MaxRetryTimes,
+			func(int32) { onTimeout(false) }, func() { onTimeout(true) })
+		smContext.T3592 = timer
 	}
 }
 
-// handleT3592Expiry runs when the UE never answered the PDU Session Release
+// handleT3592Expiry runs under SMLock when the UE never answered the PDU Session Release
 // Command. N1 Release Complete will not arrive, so queue the remaining cleanup:
 // the retry worker settles charging and then terminates the PCF policy and the
 // UDM SDM subscription.
 func (p *Processor) handleT3592Expiry(smContext *smf_context.SMContext) {
-	smContext.Log.Warn("T3592 Expires 3 times, abort notification procedure")
-	smContext.SMLock.Lock()
-	defer smContext.SMLock.Unlock()
+	smContext.Log.Warn("T3592 retries exhausted, abort PDU session release procedure")
 	smContext.T3592 = nil
 	p.SendReleaseNotification(smContext)
 	if smf_context.GetSMContextByRef(smContext.Ref) == smContext {

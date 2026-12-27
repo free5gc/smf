@@ -712,9 +712,17 @@ func TestChargingReleaseDoesNotBlockAMFResponse(t *testing.T) {
 func TestT3592ExpiryQueuesPolicyCleanup(t *testing.T) {
 	p, sm := chargingReleaseOrderSession(t)
 	sm.SMPolicyID = chargingReleaseOrderPolicyID
-	var chfReleases, policyDeletes, notifications atomic.Int32
+	var chfReleases, policyDeletes, notifications, retries atomic.Int32
 	server := chargingReleaseOrderServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case strings.HasSuffix(r.URL.Path, "/n1-n2-messages"):
+			retries.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(models.Amf_Comm_N1N2MessageTransferRspData{
+				Cause: models.Amf_Comm_N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED,
+			}); err != nil {
+				t.Error(err)
+			}
 		case strings.HasSuffix(r.URL.Path, "/release"):
 			chfReleases.Add(1)
 			w.WriteHeader(http.StatusNoContent)
@@ -733,10 +741,30 @@ func TestT3592ExpiryQueuesPolicyCleanup(t *testing.T) {
 	sm.SelectedCHFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, server.URL)
 	sm.SelectedPCFProfile = chargingReleaseOrderProfile(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, server.URL)
 
-	p.handleT3592Expiry(sm)
+	// TS 24.501 6.3.3.5 a): four retransmissions, then abort on the fifth expiry.
+	oldConfig := factory.SmfConfig
+	factory.SmfConfig = &factory.Config{Configuration: &factory.Configuration{
+		T3592: &factory.TimerValue{Enable: true, ExpireTime: 10 * time.Millisecond, MaxRetryTimes: 4},
+	}}
+	t.Cleanup(func() { factory.SmfConfig = oldConfig })
+	sm.SetState(smf_context.InActivePending)
+	sm.CommunicationClientApiPrefix = server.URL
+	sm.SMLock.Lock()
+	p.sendGSMPDUSessionReleaseCommand(sm, []byte{0x2e, 1, 1, 0xd3, 0x24})
+	timer := sm.T3592
+	sm.SMLock.Unlock()
+	require.NotNil(t, timer)
+	t.Cleanup(timer.Stop)
+
+	require.Eventually(t, func() bool {
+		sm.SMLock.Lock()
+		defer sm.SMLock.Unlock()
+		_, queued := p.chargingReleases.Load(sm.Ref)
+		return queued && sm.T3592 == nil
+	}, 2*time.Second, time.Millisecond, "T3592 expiry must queue NF cleanup")
+	require.Equal(t, int32(5), timer.ExpireTimes())
+	require.Equal(t, int32(4), retries.Load())
 	require.Equal(t, int32(1), notifications.Load())
-	_, queued := p.chargingReleases.Load(sm.Ref)
-	require.True(t, queued, "T3592 expiry must queue NF cleanup")
 
 	retryChargingNow(p)
 	require.Eventually(t, func() bool { return smf_context.GetSMContextByRef(sm.Ref) == nil },
