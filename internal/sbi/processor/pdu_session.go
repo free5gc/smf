@@ -705,21 +705,22 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		smContext.SetState(smf_context.ModificationPending)
 		response.JsonData.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
 		smContext.UpCnxState = body.JsonData.UpCnxState
-		// UE location change is a charging event
-		// TODO: This is not tested yet
 		if !reflect.DeepEqual(prevUeLocation, body.JsonData.UeLocation) {
-			// All rating group related to this Pdu session should send charging request
-			for _, dataPath := range tunnel.DataPathPool {
-				if dataPath.Activated {
-					for curDataPathNode := dataPath.FirstDPNode; curDataPathNode != nil; curDataPathNode = curDataPathNode.Next() {
-						if curDataPathNode.IsANUPF() {
-							rules := pfcpStateForNode(pathRules, curDataPathNode)
-							rules.urrList = append(rules.urrList, curDataPathNode.UpLinkTunnel.PDR.URR...)
-							p.QueryReport(smContext, rules.upf, rules.urrList,
-								models.Chf_ConvCharging_TriggerType_USER_LOCATION_CHANGE)
-						}
-					}
+			// Query each PFCP session once (TS 29.244 §5.2.2.3.1). Keep the URRs
+			// separate from pathRules, which is sent later to update the FARs.
+			queries := make(map[string]*PFCPState)
+			for _, path := range tunnel.DataPathPool {
+				node := path.FirstDPNode
+				if !path.Activated || node == nil || !node.IsANUPF() || node.UpLinkTunnel == nil {
+					continue
 				}
+				if pdr := node.UpLinkTunnel.PDR; pdr != nil && len(pdr.URR) > 0 {
+					rules := pfcpStateForNode(queries, node)
+					rules.urrList = append(rules.urrList, pdr.URR...)
+				}
+			}
+			for _, rules := range queries {
+				p.QueryReport(smContext, rules.upf, rules.urrList, models.Chf_ConvCharging_TriggerType_USER_LOCATION_CHANGE)
 			}
 
 			p.ReportUsageAndUpdateQuota(smContext)

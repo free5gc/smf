@@ -1349,21 +1349,29 @@ func TestDeactivationBuffersAtEachAccessUPF(t *testing.T) {
 	}
 }
 
-// The usage of each URR is queried at the UPF that has it, and no other UPF gets the URR.
+// Query each URR once per PFCP session, even when multiple paths share the same access UPF.
 func TestDeactivationQueriesURRsAtTheirUPF(t *testing.T) {
 	e, upf := newSeparateAccessSession(t, nil)
-	want := make(map[string][]uint32)
-	for i, path := range []*smf_context.DataPath{
-		e.sm.Tunnel.DataPathPool.GetDefaultPath(), e.sm.PCCRules["FteidPccRule-2"].Datapath,
-	} {
+	addURRs := func(path *smf_context.DataPath, ids ...uint32) {
+		t.Helper()
 		node := path.FirstDPNode
-		urr, err := node.UPF.AddURR(uint32(50+i), smf_context.NewVolumeThreshold(1000))
-		require.NoError(t, err)
-		urr = e.sm.RegisterUrr(node.UPF.UUID(), urr)
-		e.sm.PDRAppendURRs(node.UPF.UUID(), node.UpLinkTunnel.PDR, []*smf_context.URR{urr})
-		e.sm.SetUrrState(node.UPF.UUID(), urr.URRID, smf_context.RULE_CREATE)
-		want[node.GetNodeIP()] = []uint32{urr.URRID}
+		upfID := node.UPF.UUID()
+		for _, id := range ids {
+			urr := e.sm.GetUrrRule(upfID, id)
+			if urr == nil {
+				var err error
+				urr, err = node.UPF.AddURR(id, smf_context.NewVolumeThreshold(1000))
+				require.NoError(t, err)
+				e.sm.RegisterUrr(upfID, urr)
+				e.sm.SetUrrState(upfID, id, smf_context.RULE_CREATE)
+			}
+			e.sm.PDRAppendURRs(upfID, node.UpLinkTunnel.PDR, []*smf_context.URR{urr})
+		}
 	}
+	// ID 50 is shared by two paths on one UPF and reused independently on the other.
+	addURRs(e.sm.Tunnel.DataPathPool.GetDefaultPath(), 50, 51)
+	addURRs(e.sm.PCCRules["FteidPccRule-2"].Datapath, 50, 52)
+	addURRs(e.sm.PCCRules["FteidPccRule-3"].Datapath, 50, 53)
 
 	rec := e.updateSMContext(t, &models.Smf_PDUSess_SmContextUpdateData{
 		UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
@@ -1374,16 +1382,22 @@ func TestDeactivationQueriesURRsAtTheirUPF(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	queried := make(map[string][]uint32)
 	for _, request := range upf.requests {
+		require.Equal(t, e.sm.PFCPContext[request.upf].RemoteSEID, request.remoteSEID)
 		require.Empty(t, request.createURR, "UPF %s", request.upf)
+		if len(request.updateFAR) != 0 {
+			require.Empty(t, request.queryURR)
+			continue
+		}
+		require.NotEmpty(t, request.queryURR)
+		require.NotContains(t, queried, request.upf, "duplicate query for UPF %s", request.upf)
 		for _, query := range request.queryURR {
 			id, err := query.URRID()
 			require.NoError(t, err)
-			if !slices.Contains(queried[request.upf], id) {
-				queried[request.upf] = append(queried[request.upf], id)
-			}
+			queried[request.upf] = append(queried[request.upf], id)
 		}
 	}
-	require.Equal(t, want, queried)
+	require.ElementsMatch(t, []uint32{50, 51, 53}, queried[fteidTestUPF])
+	require.ElementsMatch(t, []uint32{50, 52}, queried[fteidTestPSA])
 }
 
 // The completion of an N2 handover moves the downlink of each flow on the master bearer to the target's tunnel at the
