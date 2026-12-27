@@ -332,17 +332,58 @@ func TestApplySessionRules(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			before := maps.Clone(smctx.SessionRules)
+			selected := smctx.SelectedSessionRule()
 			err := smctx.ApplySessionRules(tc.decision)
 			if tc.noErr {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
+				require.Equal(t, before, smctx.SessionRules)
+				require.Same(t, selected, smctx.SelectedSessionRule())
 			}
 			if tc.expectedSessRules != nil {
 				require.Equal(t, tc.expectedSessRules, smctx.SessionRules)
 			}
 		})
 	}
+}
+
+func TestApplySessionRulesRejectsRemovingAllRules(t *testing.T) {
+	initConfig()
+	sm := smf_context.NewSMContext("imsi-208930000000001", 10)
+	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
+	active := smf_context.NewSessionRule(&models.Pcf_SMPolCtrl_SessionRule{SessRuleId: "active"})
+	other := smf_context.NewSessionRule(&models.Pcf_SMPolCtrl_SessionRule{SessRuleId: "other"})
+	sm.SessionRules["active"], sm.SessionRules["other"] = active, other
+	sm.SelectedSessionRuleID = "active"
+
+	err := sm.ApplySessionRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{"active": nil, "other": nil},
+	})
+	require.Error(t, err)
+	require.Same(t, active, sm.SelectedSessionRule())
+	require.Same(t, other, sm.SessionRules["other"])
+
+	// The next delta still relies on the active rule. An unknown ID removes nothing.
+	require.NoError(t, sm.ApplySessionRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{"other": nil, "unknown": nil},
+	}))
+	require.Len(t, sm.SessionRules, 1)
+	require.Same(t, active, sm.SelectedSessionRule())
+
+	// The PCF can replace the last rule in a single decision (TS 29.512, 4.2.6.3.1).
+	replacement := &models.Pcf_SMPolCtrl_SessionRule{
+		SessRuleId:   "new",
+		AuthSessAmbr: &models.Ambr{Uplink: "1000 Kbps", Downlink: "1000 Kbps"},
+		AuthDefQos:   &models.Pcf_SMPolCtrl_AuthorizedDefaultQos{Var5qi: 9, Arp: &models.Arp{PriorityLevel: 8}},
+	}
+	require.NoError(t, sm.ApplySessionRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{"active": nil, "new": replacement},
+	}))
+	require.Len(t, sm.SessionRules, 1)
+	require.Equal(t, "new", sm.SelectedSessionRuleID)
+	require.Same(t, replacement, sm.SelectedSessionRule().Pcf_SMPolCtrl_SessionRule)
 }
 
 func TestApplyPccRules(t *testing.T) {

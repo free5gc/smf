@@ -26,6 +26,22 @@ func (c *SMContext) ApplySessionRules(
 		return fmt.Errorf("SmPolicyDecision is nil")
 	}
 
+	// TS 29.512 4.2.6.3.1 allows combined operations. Check the whole decision
+	// before changing any rule so a replacement can accompany the last removal.
+	ruleCount := len(c.SessionRules)
+	for id, rule := range decision.SessRules {
+		_, installed := c.SessionRules[id]
+		switch {
+		case rule == nil && installed:
+			ruleCount--
+		case rule != nil && !installed:
+			ruleCount++
+		}
+	}
+	if ruleCount == 0 {
+		return fmt.Errorf("ApplySessionRules: no session rule")
+	}
+
 	for id, r := range decision.SessRules {
 		if r == nil {
 			c.Log.Debugf("Delete SessionRule[%s]", id)
@@ -39,10 +55,6 @@ func (c *SMContext) ApplySessionRules(
 				c.SessionRules[id] = NewSessionRule(r)
 			}
 		}
-	}
-
-	if len(c.SessionRules) == 0 {
-		return fmt.Errorf("ApplySessionRules: no session rule")
 	}
 
 	if c.SelectedSessionRuleID == "" ||
