@@ -144,11 +144,16 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 			c.JSON(http.StatusInternalServerError, problem)
 			return
 		}
-		// TODO: Response data type -
-		// [200 OK] UeCampingRep
-		// [200 OK] array(PartialSuccessReport)
-		// TS 29.512 V17.18.0, 4.2.3.2 and 4.2.3.16: use ErrorReport for the rejected
-		// PCC rules. The SMF enforces the rules together and does not use PartialSuccessReport.
+		// TS 29.512 V17.11.0 clauses 4.2.3.2 and 4.2.3.16, Table 5.6.2.33-1:
+		// report only failed rules after enforcing the rest. Total failure uses HTTP 400.
+		var failure *smf_context.PccRuleError
+		if errors.As(err, &failure) && failure.Partial {
+			c.JSON(http.StatusOK, []models.Pcf_SMPolCtrl_PartialSuccessReport{{
+				FailureCause: models.Pcf_SMPolCtrl_FailureCause_PCC_RULE_EVENT,
+				RuleReports:  failure.RuleReports,
+			}})
+			return
+		}
 		if errorReport := pccRuleErrorReport(err); errorReport != nil {
 			c.JSON(http.StatusBadRequest, errorReport)
 			return
@@ -192,8 +197,24 @@ func (p *Processor) enforceSmPolicyDecision(
 	}
 
 	pccAttempted = true
-	if err := smContext.ApplyPccRules(decision); err != nil {
-		return err
+	// TS 29.512 V17.11.0 clauses 4.2.3.16 and 4.2.4.15: complete enforcement
+	// for accepted rules before reporting partial success.
+	ruleErr := smContext.ApplyPccRuleUpdate(decision)
+	if ruleErr != nil {
+		var failure *smf_context.PccRuleError
+		if !errors.As(ruleErr, &failure) || !failure.Partial {
+			return ruleErr
+		}
+		// TS 29.512 V17.11.0 clause 4.2.4.14: an old rule retained after a
+		// failed update cannot confirm allocation for the rejected change.
+		if allocation := smContext.PendingPolicyAllocation; allocation != nil && allocation.Decision == decision {
+			for _, report := range failure.RuleReports {
+				for _, id := range report.PccRuleIds {
+					delete(allocation.RuleQFIs, id)
+					delete(allocation.Rollback.PccRules, id)
+				}
+			}
+		}
 	}
 
 	if result := p.applyPolicyUpdateToUPF(smContext, decision); !result.success {
@@ -238,7 +259,7 @@ func (p *Processor) enforceSmPolicyDecision(
 	// TS 29.512 V17.18.0, 4.2.4.9: use the enforced decision's access network information trigger.
 	smContext.RecordSmPolicyDecision(decision)
 	p.reportAccessNetworkInfo(smContext, decision)
-	return nil
+	return ruleErr
 }
 
 // reportAccessNetworkInfo reports the access network information requested in an SM policy

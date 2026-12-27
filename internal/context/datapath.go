@@ -1441,16 +1441,6 @@ func (p *DataPath) AddForwardingParameters(fwdPolicyID string, teid uint32) {
 	for curDPNode := p.FirstDPNode; curDPNode != nil; curDPNode = curDPNode.Next() {
 		if curDPNode.IsAnchorUPF() {
 			curDPNode.UpLinkTunnel.PDR.FAR.ForwardingParameters.ForwardingPolicyID = fwdPolicyID
-			// TODO: Support the RouteInfo in targetTraRouting
-			// TODO: Check the message is only presents one of RouteInfo or RouteProfId and sends failure message to the PCF
-			// } else if routeInfo := targetTraRouting.RouteInfo; routeInfo != nil {
-			// 	locToRouteIP := net.ParseIP(routeInfo.Ipv4Addr)
-			// 	curDPNode.UpLinkTunnel.PDR.FAR.ForwardingParameters.OuterHeaderCreation = &pfcptype.OuterHeaderCreation{
-			// 		OuterHeaderCreationDescription: pfcptype.OuterHeaderCreationUdpIpv4,
-			// 		Ipv4Address:                    locToRouteIP,
-			// 		PortNumber:                     uint16(routeInfo.PortNumber),
-			// 	}
-			// }
 		}
 		// get old TEID
 		// TODO: remove this if RAN tunnel issue is fixed, because the AN tunnel is only one

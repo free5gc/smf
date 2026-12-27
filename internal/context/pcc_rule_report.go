@@ -11,6 +11,7 @@ import (
 // PccRuleError is the failure of the SMF to install, activate or modify the PCC rules of
 // an SM policy decision. RuleReports identifies the affected PCC rules for the PCF.
 type PccRuleError struct {
+	Partial     bool // The other rules were installed by ApplyPccRuleUpdate.
 	RuleReports []models.Pcf_SMPolCtrl_RuleReport
 	err         error
 }
@@ -32,8 +33,7 @@ type ruleFailure struct {
 }
 
 // newPccRuleError reports the PCC rules of decision that are not enforced because the PCC rule
-// failedID failed with failure. The SMF enforces the PCC rules of a decision all together (an
-// implementation limitation: partial enforcement is not supported), and leaves the SM context as
+// failedID failed with failure. This path rolls back the whole batch and leaves the SM context as
 // it was, so that the other PCC rules provisioned in decision, and the PCC rules installed before
 // that decision modifies through the data they refer to (modified), are not enforced either. A
 // PCC rule that was installed before keeps its previous definition (ruleStatus ACTIVE); a new PCC
@@ -68,6 +68,19 @@ func (c *SMContext) newPccRuleError(
 	sort.Strings(others)
 	byStatus := make(map[models.Pcf_SMPolCtrl_RuleStatus][]string)
 	for _, id := range others {
+		// TS 29.512 V17.11.0 clause 4.2.6.2.6.2: a separate failure in
+		// this batch must not hide a known steering failure.
+		rule := c.PCCRules[id]
+		if model := decision.PccRules[id]; model != nil {
+			rule = NewPCCRule(model)
+		}
+		if rule != nil && c.checkPccRoute(decision, rule) != nil {
+			reports = append(reports, models.Pcf_SMPolCtrl_RuleReport{
+				PccRuleIds: []string{id}, RuleStatus: status(id),
+				FailureCode: models.Pcf_SMPolCtrl_FailureCode_DNAI_STEERING_ERROR,
+			})
+			continue
+		}
 		byStatus[status(id)] = append(byStatus[status(id)], id)
 	}
 	for _, st := range []models.Pcf_SMPolCtrl_RuleStatus{

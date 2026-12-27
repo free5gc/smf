@@ -7,6 +7,20 @@ import (
 	"github.com/free5gc/openapi/models"
 )
 
+func (c *SMContext) checkPccRoute(decision *models.Pcf_SMPolCtrl_SmPolicyDecision, pcc *PCCRule) error {
+	// TS 29.512 V17.11.0 clause 4.2.6.2.6.2: report unenforceable routing for the selected DNAI.
+	// We select the first DNAI and only support profiles. Explicit N6 routing can accompany
+	// a profile in the same or a separate entry for that DNAI and takes precedence on overlap.
+	if _, tc := c.getSrcTgtTcData(decision.TraffContDecs, pcc.RefTcDataID()); tc != nil {
+		for _, route := range tc.RouteToLocs {
+			if route.Dnai == tc.RouteToLocs[0].Dnai && route.RouteInfo != nil {
+				return fmt.Errorf("PCC rule %s: explicit N6 routing is unsupported for DNAI %s", pcc.PccRuleId, route.Dnai)
+			}
+		}
+	}
+	return nil
+}
+
 // preparePccRule checks, before anything is changed, that the PCC rule pcc of decision can be
 // enforced: the QoS data it refers to, its QoS flow and QFI, and its flow information or the PFD of
 // its application. The QFI is assigned to pcc; a QFI newly allocated is recorded in undo. It

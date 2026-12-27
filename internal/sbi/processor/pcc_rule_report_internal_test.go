@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/wmnsk/go-pfcp/ie"
 
 	nasie "github.com/free5gc/nas/ie"
 	ngapie "github.com/free5gc/ngap/ie"
@@ -955,4 +956,84 @@ func TestQosFlowModifyUnsuccessfulIsReportedToPCF(t *testing.T) {
 	require.Equal(t, smf_context.QoSFlowSet, sm.AdditionalQosFlows[2].State, "kept by the AN")
 	require.Equal(t, previous, sm.AdditionalQosFlows[2].QoSProfile)
 	require.Equal(t, previous, sm.QosDatas[ruleReportTestQosID])
+}
+
+// TS 29.512 V17.11.0 clauses 4.2.3.16 and 4.2.6.2.6.2: report only failed
+// routes on partial success, preserving an active rule on failed modification.
+func TestRouteInfoPolicyUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		good      bool
+		rejectUPF bool
+		status    int
+	}{
+		{"partial", true, false, http.StatusOK},
+		{"all failed", false, false, http.StatusBadRequest},
+		{"UPF rejected", true, true, http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, sm, _ := newRuleReportTestSession(t)
+			old := sm.PCCRules[ruleReportTestPccRule]
+			client := &ueQosModPFCPClient{cause: ie.CauseRequestAccepted}
+			if tc.rejectUPF {
+				client.cause = ie.CauseRequestRejected
+			}
+			p.SetActivePFCPClient(client)
+			var decision models.Pcf_SMPolCtrl_SmPolicyDecision
+			require.NoError(t, json.Unmarshal([]byte(`{
+				"pccRules":{
+					"good":{"pccRuleId":"good","precedence":102,
+						"flowInfos":[{"flowDescription":"permit out 17 from 192.0.2.204/32 9999 to assigned"}]},
+					"new":{"pccRuleId":"new","precedence":101,"refTcData":["tc"],
+						"flowInfos":[{"flowDescription":"permit out 17 from 192.0.2.203/32 9999 to assigned"}]}
+				},
+				"traffContDecs":{"tc":{"tcId":"tc","routeToLocs":[
+					{"dnai":"mec","routeInfo":{"ipv6Addr":"2001:db8::10","portNumber":5000}}]}}
+			}`), &decision))
+			modified := *old.Pcf_SMPolCtrl_PccRule
+			modified.RefTcData = []string{"tc"}
+			decision.PccRules[ruleReportTestPccRule] = &modified
+			// TS 29.512 V17.11.0 clause 4.2.4.14: neither rejected change
+			// may be counted as a successful resource allocation.
+			decision.LastReqRuleData = []models.Pcf_SMPolCtrl_RequestedRuleData{{
+				RefPccRuleIds: []string{"new", ruleReportTestPccRule},
+				ReqData:       []models.Pcf_SMPolCtrl_RequestedRuleDataType{"SUCC_RES_ALLO"},
+			}}
+			if !tc.good {
+				delete(decision.PccRules, "good")
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+			p.HandleSMPolicyUpdateNotify(c, models.Pcf_SMPolCtrl_SmPolicyNotification{SmPolicyDecision: &decision}, sm.Ref)
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			require.Equal(t, tc.good, len(client.sent()) > 0)
+			require.Nil(t, sm.PendingPolicyAllocation)
+			require.Same(t, old, sm.PCCRules[ruleReportTestPccRule])
+			require.NotContains(t, sm.PCCRules, "new")
+			require.NotContains(t, sm.TrafficControlDatas, "tc")
+			require.Equal(t, tc.status == http.StatusOK, sm.PCCRules["good"] != nil)
+			if tc.rejectUPF {
+				return
+			}
+			var reports []models.Pcf_SMPolCtrl_RuleReport
+			if tc.good {
+				var partial []models.Pcf_SMPolCtrl_PartialSuccessReport
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &partial))
+				require.Len(t, partial, 1)
+				require.Equal(t, models.Pcf_SMPolCtrl_FailureCause_PCC_RULE_EVENT, partial[0].FailureCause)
+				reports = partial[0].RuleReports
+			} else {
+				var failure models.Pcf_SMPolCtrl_ErrorReport
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &failure))
+				require.NotNil(t, failure.Error)
+				require.Equal(t, "PCC_RULE_EVENT", failure.Error.Cause)
+				reports = failure.RuleReports
+			}
+			require.ElementsMatch(t, []models.Pcf_SMPolCtrl_RuleReport{
+				{PccRuleIds: []string{"new"}, RuleStatus: "INACTIVE", FailureCode: "DNAI_STEERING_ERROR"},
+				{PccRuleIds: []string{ruleReportTestPccRule}, RuleStatus: "ACTIVE", FailureCode: "DNAI_STEERING_ERROR"},
+			}, reports)
+		})
+	}
 }
