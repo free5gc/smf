@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/ngap/aper"
 	ngapie "github.com/free5gc/ngap/ie"
 	"github.com/free5gc/openapi/models"
@@ -153,6 +154,53 @@ func TestGoldenBuildPDUSessionResourceModifyConfirmTransfer(t *testing.T) {
 	require.Equal(t, aper.OctetString{0x00, 0x00, 0x01, 0x03}, gtpTunnel.GTPTEID.Value)
 	require.Equal(t, []byte(net.ParseIP("127.0.0.8").To4()),
 		gtpTunnel.TransportLayerAddress.Value.Bytes)
+}
+
+func TestSetupRequestTransferSelectedPDUSessionType(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selected uint8
+		want     aper.Enumerated
+	}{
+		{"IPv4", nasie.PDUSessType_IPv4, ngapie.PDUSessionTypePresentIpv4},
+		{"IPv6", nasie.PDUSessType_IPv6, ngapie.PDUSessionTypePresentIpv6},
+		{"IPv4v6", nasie.PDUSessType_IPv4v6, ngapie.PDUSessionTypePresentIpv4v6},
+		{"Ethernet", nasie.PDUSessType_Ethernet, ngapie.PDUSessionTypePresentEthernet},
+		{"Unstructured", nasie.PDUSessType_Unstructured, ngapie.PDUSessionTypePresentUnstructured},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newGSMTestContext()
+			ctx.SelectedPDUSessionType = tc.selected
+			ctx.Tunnel = newTestUPTunnel()
+			n3 := ctx.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode.UPF.N3Interfaces[0]
+			n3.IPv6EndPointAddresses = []net.IP{net.ParseIP("2001:db8::8")}
+			// Use a literal address for the non-IP session types' N3 fallback.
+			n3.EndpointFQDN = "127.0.0.8"
+
+			buf, err := BuildPDUSessionResourceSetupRequestTransfer(ctx)
+			require.NoError(t, err)
+			var decoded ngapie.PDUSessionResourceSetupRequestTransfer
+			require.NoError(t, ngapie.UnmarshalBinary(buf, &decoded))
+			var types []aper.Enumerated
+			for _, ie := range decoded.ProtocolIEs.List {
+				if ie.PDUSessionType != nil {
+					types = append(types, ie.PDUSessionType.Value)
+				}
+			}
+			require.Equal(t, []aper.Enumerated{tc.want}, types)
+		})
+	}
+}
+
+func TestSetupRequestTransferRejectsReservedPDUSessionType(t *testing.T) {
+	ctx := newGSMTestContext()
+	ctx.SelectedPDUSessionType = nasie.PDUSessType_Reserved
+	ctx.Tunnel = newTestUPTunnel()
+	ctx.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode.UPF.N3Interfaces[0].EndpointFQDN = "127.0.0.8"
+
+	buf, err := BuildPDUSessionResourceSetupRequestTransfer(ctx)
+	require.Error(t, err)
+	require.Nil(t, buf)
 }
 
 func TestGoldenBuildPDUSessionResourceSetupRequestTransfer(t *testing.T) {
