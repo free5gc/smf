@@ -943,12 +943,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		if err = smf_context.HandlePathSwitchRequestTransfer(
 			relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
-			smContext.Log.Errorf("Handle PathSwitchRequestTransfer: %+v", err)
-
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, smf_errors.N2SmError.Cause)
-			c.JSON(http.StatusForbidden, models.Smf_PDUSess_SmContextUpdateError{
-				Error: &smf_errors.N2SmError,
-			})
+			p.rejectPathSwitchRequest(c, smContext, err)
 			return
 		}
 
@@ -1298,6 +1293,35 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// So, local release smCtx and notify AMF after sending PDUSessionResourceReleaseCommand
 		p.queueSMContextRelease(smContext, true)
 	}
+}
+
+// TS 29.502 5.2.2.3.3 step 2b requires a Path Switch Request Unsuccessful
+// Transfer with the cause when the SMF cannot switch the downlink tunnel.
+func (p *Processor) rejectPathSwitchRequest(c *gin.Context, smContext *smf_context.SMContext, reason error) {
+	smContext.Log.Warnf("Reject Path Switch Request: %v", reason)
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, smf_errors.N2SmError.Cause)
+	failure := &models.Smf_PDUSess_SmContextUpdateError{Error: &smf_errors.N2SmError}
+	cause := &ngapie.CauseProtocol{Value: ngapie.CauseProtocolPresentSemanticError}
+	var syntaxErr *ngapie.TransferSyntaxErr
+	switch {
+	case errors.As(reason, &syntaxErr):
+		cause.Value = ngapie.CauseProtocolPresentTransferSyntaxError
+	case errors.Is(reason, smf_context.ErrTooManyPathSwitchTunnels):
+		// TS 38.413 10.3.6, too many occurrences of an IE or IE group.
+		cause.Value = ngapie.CauseProtocolPresentAbstractSyntaxErrorFalselyConstructedMessage
+	}
+	buf, err := smf_context.BuildPathSwitchRequestUnsuccessfulTransfer(cause)
+	if err != nil {
+		smContext.Log.Errorf("Build PathSwitchRequestUnsuccessfulTransfer failed: %v", err)
+		c.JSON(http.StatusForbidden, failure)
+		return
+	}
+	failure.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ_FAIL
+	failure.N2SmInfo = &models.RefToBinaryData{ContentId: "PATH_SWITCH_REQ_FAIL"}
+	c.Render(http.StatusForbidden, openapi.MultipartRelatedRender{Data: models.UpdateSmContextResponse403{
+		JsonData:                  failure,
+		BinaryDataN2SmInformation: related(failure.N2SmInfo.ContentId, buf),
+	}})
 }
 
 // rejectPDUSessionResourceModifyIndication answers a PDU Session Resource

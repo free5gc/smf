@@ -269,6 +269,8 @@ func HandlePDUSessionResourceSetupUnsuccessfulTransfer(b []byte, ctx *SMContext)
 	return nil
 }
 
+var ErrTooManyPathSwitchTunnels = errors.New("more than one additional DL tunnel in Path Switch Request")
+
 func HandlePathSwitchRequestTransfer(b []byte, ctx *SMContext) error {
 	pathSwitchRequestTransfer := ngapie.PathSwitchRequestTransfer{}
 
@@ -281,9 +283,37 @@ func HandlePathSwitchRequestTransfer(b []byte, ctx *SMContext) error {
 		return errors.New("pathSwitchRequestTransfer.DLNGUUPTNLInformation.Choice")
 	}
 
+	// Validate both endpoints before updating either tunnel's forwarding rules.
+	// TS 38.413 9.3.4.8 makes the additional DL information optional.
+	var secondary *ngapie.GTPTunnel
+	if extensions := pathSwitchRequestTransfer.IEExtensions; ctx.NrdcIndicator && extensions != nil {
+		for _, ext := range extensions.List {
+			if ext.Id.Value != ngapie.ProtocolIEIDAdditionalDLQosFlowPerTNLInformation {
+				continue
+			}
+			// TS 38.413 9.3.2.1 supports one additional tunnel in Release 17.
+			info := ext.AdditionalDLQosFlowPerTNLInformation
+			if secondary != nil || (info != nil && len(info.List) > 1) {
+				return ErrTooManyPathSwitchTunnels
+			}
+			if info == nil || len(info.List) == 0 || info.List[0].QosFlowPerTNLInformation == nil {
+				return errors.New("invalid AdditionalDLQosFlowPerTNLInformation in Path Switch Request")
+			}
+			secondary = gtpTunnelFromUPTransport(info.List[0].QosFlowPerTNLInformation.UPTransportLayerInformation)
+			if secondary == nil {
+				return errors.New("missing GTP tunnel for the secondary bearer in Path Switch Request")
+			}
+		}
+	}
+
 	ctx.Tunnel.UpdateANInformation(
 		GTPTunnel.TransportLayerAddress.Value.Bytes,
 		binary.BigEndian.Uint32(GTPTunnel.GTPTEID.Value))
+	if secondary != nil {
+		ctx.DCTunnel.UpdateANInformation(
+			secondary.TransportLayerAddress.Value.Bytes,
+			binary.BigEndian.Uint32(secondary.GTPTEID.Value))
+	}
 
 	ctx.UpSecurityFromPathSwitchRequestSameAsLocalStored = true
 
@@ -314,31 +344,6 @@ func HandlePathSwitchRequestTransfer(b []byte, ctx *SMContext) error {
 
 			// SMF shall support logging capabilities for this mismatch event TS 33.501 6.6.1
 			logger.PduSessLog.Warnf("Received UP security policy mismatch from SMF locally stored")
-		}
-	}
-
-	// If NRDC is activated
-	// update the DC tunnel AN information from Additional DL QoS Flow per TNL Information at IE Extensions
-	if ctx.NrdcIndicator {
-		ieExtensions := pathSwitchRequestTransfer.IEExtensions
-		if ieExtensions == nil {
-			logger.PduSessLog.Warnf("PathSwitchRequestTransfer IEExtensions is nil when NRDC is activated")
-		} else {
-			for _, extIE := range ieExtensions.List {
-				if extIE.Id.Value == ngapie.ProtocolIEIDAdditionalDLQosFlowPerTNLInformation {
-					qosFlowInfo := extIE.AdditionalDLQosFlowPerTNLInformation.List[0]
-					DCGTPTunnel := gtpTunnelFromUPTransport(
-						qosFlowInfo.QosFlowPerTNLInformation.UPTransportLayerInformation)
-					if DCGTPTunnel == nil {
-						logger.PduSessLog.Warnf("AdditionalDLQosFlowPerTNLInformation without GTPTunnel choice")
-						break
-					}
-					ctx.DCTunnel.UpdateANInformation(
-						DCGTPTunnel.TransportLayerAddress.Value.Bytes,
-						binary.BigEndian.Uint32(DCGTPTunnel.GTPTEID.Value))
-					break
-				}
-			}
 		}
 	}
 
