@@ -462,6 +462,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	// Set by an accepted PDU Session Resource Modify Indication: puts back the
 	// split state the indication found if the UPF refuses the N4 update.
 	var restoreSplitState func()
+	var ueReleaseRequest *message.PDUSessRelReq
 	var pfcpResponseStatus smf_context.PFCPSessionResponseStatus
 	var response models.UpdateSmContextResponse200
 	response.JsonData = new(models.Smf_PDUSess_SmContextUpdatedData)
@@ -504,10 +505,22 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 		switch m := gsmMessage.(type) {
 		case *message.PDUSessRelReq:
-			// TS 24.501 6.3.3.5 c): ignore a colliding Release Request for
-			// this session. Keep the original PTI and T3592 retry budget.
 			if smContext.State() == smf_context.InActivePending && int32(m.PDUSessId) == smContext.PDUSessionID {
-				break
+				// TS 24.501 6.3.3.5 c): a collision requires a Release Command already sent.
+				if smContext.ReleaseCommandSent {
+					break
+				}
+				// A context already queued for removal must not start a new NAS procedure.
+				if work, ok := p.chargingReleases.Load(smContext.Ref); ok && work.(*chargingReleaseContinuation).removalRequested {
+					break
+				}
+				// Recovery can finish N4 deletion before the AMF accepts N1.
+				// Use the UE's PTI without repeating N4 deletion or NF cleanup.
+				if smContext.PFCPReleaseDone {
+					HandlePDUSessionReleaseRequest(smContext, m)
+					ueReleaseRequest = m
+					break
+				}
 			}
 			smContext.CheckState(smf_context.Active)
 			// Wait till the state becomes Active again
@@ -534,31 +547,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				}
 			}
 
-			cause := nasie.Cause5GSM_RegularDeactivation
-			if m.Cause5GSM != nil {
-				cause = m.Cause5GSM.Value
-			}
-
-			if buf, err = smf_context.
-				BuildGSMPDUSessionReleaseCommand(smContext, cause, true); err != nil {
-				smContext.Log.Errorf("Build GSM PDUSessionReleaseCommand failed: %+v", err)
-			} else {
-				response.BinaryDataN1SmMessage = &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buf}
-				response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "PDUSessionReleaseCommand"}
-				p.sendGSMPDUSessionReleaseCommand(smContext, buf)
-			}
-
-			// Only send N2 PDU Session Resource Release when UP connection is active
-			if smContext.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATED {
-				if buf, err = smf_context.
-					BuildPDUSessionResourceReleaseCommandTransfer(smContext); err != nil {
-					smContext.Log.Errorf("Build PDUSessionResourceReleaseCommandTransfer failed: %+v", err)
-				} else {
-					response.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_PDU_RES_REL_CMD
-					response.BinaryDataN2SmInformation = related("PDUResourceReleaseCommand", buf)
-					response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "PDUResourceReleaseCommand"}
-				}
-			}
+			ueReleaseRequest = m
 
 			smContext.SetState(smf_context.PFCPModification)
 
@@ -1170,6 +1159,19 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		smContext.Log.Infoln("[SMF] Cause_REL_DUE_TO_DUPLICATE_SESSION_ID")
 	}
 
+	// Only a successful response carrying the Release Command supersedes
+	// a pending recovery transfer. T3592 can be disabled independently.
+	renderReleaseResponse := func() {
+		if ueReleaseRequest != nil {
+			prepareUEReleaseCommand(smContext, ueReleaseRequest, &response)
+		}
+		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		if ueReleaseRequest != nil && response.BinaryDataN1SmMessage != nil && !c.IsAborted() {
+			p.pfcpRecoveries.Delete(smContext)
+			p.sendGSMPDUSessionReleaseCommand(smContext, response.BinaryDataN1SmMessage.Content)
+		}
+	}
+
 	// Check FSM and take corresponding action
 	switch smContext.State() {
 	case smf_context.PFCPModification:
@@ -1258,7 +1260,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 			smContext.Log.Traceln("In case SessionReleaseSuccess")
 			smContext.SetState(smf_context.InActivePending)
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			renderReleaseResponse()
 
 		case smf_context.SessionReleaseFailed:
 			// Update SmContext Request(N1 PDU Session Release Request)
@@ -1292,7 +1294,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 	case smf_context.InActive, smf_context.InActivePending:
 		smContext.Log.Traceln("In case InActive, InActivePending")
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		renderReleaseResponse()
 	default:
 		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 	}
@@ -1645,7 +1647,36 @@ func (p *Processor) refuseUnknownPTI(c *gin.Context, smContext *smf_context.SMCo
 	c.Render(http.StatusForbidden, openapi.MultipartRelatedRender{Data: errResponse})
 }
 
-// The caller holds SMLock until the new T3592 has been installed.
+func prepareUEReleaseCommand(smContext *smf_context.SMContext, m *message.PDUSessRelReq,
+	response *models.UpdateSmContextResponse200,
+) {
+	cause := nasie.Cause5GSM_RegularDeactivation
+	if m.Cause5GSM != nil {
+		cause = m.Cause5GSM.Value
+	}
+	buf, err := smf_context.BuildGSMPDUSessionReleaseCommand(smContext, cause, true)
+	if err != nil {
+		smContext.Log.Errorf("Build GSM PDUSessionReleaseCommand failed: %+v", err)
+		return
+	}
+	response.BinaryDataN1SmMessage = related("PDUSessionReleaseCommand", buf)
+	response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: response.BinaryDataN1SmMessage.ContentID}
+
+	if smContext.UpCnxState != models.Smf_PDUSess_UpCnxState_ACTIVATED {
+		return
+	}
+	n2, err := smf_context.BuildPDUSessionResourceReleaseCommandTransfer(smContext)
+	if err != nil {
+		smContext.Log.Errorf("Build PDUSessionResourceReleaseCommandTransfer failed: %+v", err)
+		return
+	}
+	response.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_PDU_RES_REL_CMD
+	response.BinaryDataN2SmInformation = related("PDUResourceReleaseCommand", n2)
+	response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: response.BinaryDataN2SmInformation.ContentID}
+}
+
+// The caller holds SMLock and has returned the Release Command to the AMF
+// or received N1_N2_TRANSFER_INITIATED for a network-initiated release.
 func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMContext, nasPdu []byte) {
 	n1n2Request := models.N1N2MessageTransferRequestBody{}
 	n1n2Request.JsonData = &models.Amf_Comm_N1N2MessageTransferReqData{
@@ -1657,6 +1688,7 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 	}
 	n1n2Request.BinaryDataN1Message = related("GSM_NAS", nasPdu)
 	smContext.StopT3592()
+	smContext.ReleaseCommandSent = true
 
 	// Start T3592
 	t3592 := factory.SmfConfig.Configuration.T3592
