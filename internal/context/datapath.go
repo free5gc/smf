@@ -633,12 +633,12 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(
 				var bitRateKbpsULMBR uint64
 				var bitRateKbpsDLMBR uint64
 				var bitRateConvertErr error
-				bitRateKbpsULMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Uplink)
+				bitRateKbpsULMBR, bitRateConvertErr = util.PFCPBitRateKbps(sessionRule.AuthSessAmbr.Uplink)
 				if bitRateConvertErr != nil {
 					logger.PduSessLog.Errorln("Cannot get the unit of ULMBR, please check the settings in web console")
 					return bitRateConvertErr
 				}
-				bitRateKbpsDLMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Downlink)
+				bitRateKbpsDLMBR, bitRateConvertErr = util.PFCPBitRateKbps(sessionRule.AuthSessAmbr.Downlink)
 				if bitRateConvertErr != nil {
 					logger.PduSessLog.Errorln("Cannot get the unit of DLMBR, please check the settings in web console")
 					return bitRateConvertErr
@@ -922,12 +922,12 @@ func (dataPath *DataPath) ActivateDcTunnelAndPDR(
 				var bitRateKbpsULMBR uint64
 				var bitRateKbpsDLMBR uint64
 				var bitRateConvertErr error
-				bitRateKbpsULMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Uplink)
+				bitRateKbpsULMBR, bitRateConvertErr = util.PFCPBitRateKbps(sessionRule.AuthSessAmbr.Uplink)
 				if bitRateConvertErr != nil {
 					logger.PduSessLog.Errorln("Cannot get the unit of ULMBR, please check the settings in web console")
 					return bitRateConvertErr
 				}
-				bitRateKbpsDLMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Downlink)
+				bitRateKbpsDLMBR, bitRateConvertErr = util.PFCPBitRateKbps(sessionRule.AuthSessAmbr.Downlink)
 				if bitRateConvertErr != nil {
 					logger.PduSessLog.Errorln("Cannot get the unit of DLMBR, please check the settings in web console")
 					return bitRateConvertErr
@@ -1390,22 +1390,22 @@ func flowQERProfile(c *SMContext, qfi uint8, qos *models.Pcf_SMPolCtrl_QosData) 
 	}
 	gbrFlow := isGBRFlow(qos)
 	if gbrFlow || qos.MaxbrUl != "" || qos.MaxbrDl != "" {
-		ul, err := util.BitRateTokbps(qos.MaxbrUl)
+		ul, err := util.PFCPBitRateKbps(qos.MaxbrUl)
 		if err != nil {
 			return nil, fmt.Errorf("flow QFI %d MBR uplink: %w", qfi, err)
 		}
-		dl, err := util.BitRateTokbps(qos.MaxbrDl)
+		dl, err := util.PFCPBitRateKbps(qos.MaxbrDl)
 		if err != nil {
 			return nil, fmt.Errorf("flow QFI %d MBR downlink: %w", qfi, err)
 		}
 		profile.MBR = &pfcptype.MBR{ULMBR: ul, DLMBR: dl}
 	}
 	if gbrFlow {
-		ul, err := util.BitRateTokbps(qos.GbrUl)
+		ul, err := util.PFCPBitRateKbps(qos.GbrUl)
 		if err != nil {
 			return nil, fmt.Errorf("flow QFI %d GBR uplink: %w", qfi, err)
 		}
-		dl, err := util.BitRateTokbps(qos.GbrDl)
+		dl, err := util.PFCPBitRateKbps(qos.GbrDl)
 		if err != nil {
 			return nil, fmt.Errorf("flow QFI %d GBR downlink: %w", qfi, err)
 		}

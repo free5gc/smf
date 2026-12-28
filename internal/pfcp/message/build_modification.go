@@ -201,6 +201,15 @@ func PrepareSessionModificationRequest(
 			}
 			ies = append(ies, createQER)
 			changes.add(&qer.State, context.RULE_CREATE)
+		} else if qer.State == context.RULE_UPDATE {
+			// TS 29.244 V17.10.0, Table 7.5.4.5-1 NOTE 1 and 8.2.8:
+			// send only the QER ID and the changed 40-bit Session-AMBR rates.
+			mbr := qer.MBR
+			if mbr == nil || mbr.ULMBR > maxPFCPBitrate || mbr.DLMBR > maxPFCPBitrate {
+				return nil, nil, fmt.Errorf("build Update QER %d: missing or out-of-range MBR", qerID)
+			}
+			ies = append(ies, ie.NewUpdateQER(ie.NewQERID(qerID), ie.NewMBR(mbr.ULMBR, mbr.DLMBR)))
+			changes.add(&qer.State, context.RULE_CREATE)
 		} else if qer.State != context.RULE_CREATE && qer.State != context.RULE_REMOVE {
 			return nil, nil, fmt.Errorf("build Session Modification QER %d: unsupported state %d", qer.QERID, qer.State)
 		}

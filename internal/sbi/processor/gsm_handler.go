@@ -139,7 +139,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 		prevQoSRuleIDs[id] = ruleID
 	}
 
-	smPolicyDecision, err_ := p.Consumer().SendSMPolicyAssociationUpdateByUERequestModification(
+	smPolicyDecision, removed, err_ := p.Consumer().SendSMPolicyAssociationUpdateByUERequestModification(
 		smCtx, reqQoSRules, reqQoSFlowDescs)
 	if err_ != nil {
 		return nil, fmt.Errorf("sm policy update failed: %w", err_)
@@ -154,7 +154,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 	p.reportAccessNetworkInfo(smCtx, smPolicyDecision)
 
 	// Update SessionRule from decision
-	if errApplySessionRules := smCtx.ApplySessionRules(smPolicyDecision); errApplySessionRules != nil {
+	if errApplySessionRules := smCtx.ApplySessionRules(smPolicyDecision, removed...); errApplySessionRules != nil {
 		return nil, fmt.Errorf("PDUSessionSMContextCreate err: %v", errApplySessionRules)
 	}
 

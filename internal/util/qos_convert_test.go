@@ -126,3 +126,24 @@ func TestBitRateToKbpsPreservesFractionBeforeScaling(t *testing.T) {
 		})
 	}
 }
+
+// TS 29.571 V17.11.0 Table 5.5.2-1 and TS 29.244 V17.10.0, 8.2.8 and 8.2.9.
+func TestPFCPBitRate(t *testing.T) {
+	for input, want := range map[string]uint64{
+		"1.5 Mbps": 1500, "1501 bps": 2, "0.125 Gbps": 125000, "0.001 bps": 1,
+		"1.000000000000000001 Kbps": 2, "0.000000001 Tbps": 1, "0 bps": 0, "1099511627775 Kbps": 1099511627775,
+	} {
+		got, err := util.PFCPBitRateKbps(input)
+		if err != nil || got != want {
+			t.Errorf("%q: got %d, %v, want %d", input, got, err, want)
+		}
+	}
+	for _, input := range []string{
+		"1 mbps", "1 Mbps extra", "-1 Mbps", "1e3 bps", "1. Kbps",
+		"1099511627775.1 Kbps", "18446744073709551616 Kbps",
+	} {
+		if _, err := util.PFCPBitRateKbps(input); err == nil {
+			t.Errorf("accepted %q", input)
+		}
+	}
+}

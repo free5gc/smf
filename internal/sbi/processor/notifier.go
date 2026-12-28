@@ -91,7 +91,7 @@ func (p *Processor) chargingNotificationProcedure(
 func (p *Processor) HandleSMPolicyUpdateNotify(
 	c *gin.Context,
 	request models.Pcf_SMPolCtrl_SmPolicyNotification,
-	smContextRef string,
+	smContextRef string, removedConditions ...string,
 ) {
 	logger.PduSessLog.Infoln("In HandleSMPolicyUpdateNotify")
 	decision := request.SmPolicyDecision
@@ -132,7 +132,7 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 			delete(smContext.RuleReportRounds, id)
 		}
 	}
-	if err := p.enforceSmPolicyDecision(smContext, decision); err != nil {
+	if err := p.enforceSmPolicyDecision(smContext, decision, removedConditions...); err != nil {
 		smContext.Log.Errorf("SMPolicyUpdateNotify err: %+v", err)
 		if errors.Is(err, errPFCPPolicyUpdate) {
 			// TS 29.512 V17.18.0, 4.2.3.2 and 5.7 require a notification error response.
@@ -167,6 +167,7 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 // changes in the PCF response.
 func (p *Processor) enforceSmPolicyDecision(
 	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+	removedConditions ...string,
 ) error {
 	previousState := smContext.State()
 	smContext.SetState(smf_context.ModificationPending)
@@ -187,7 +188,7 @@ func (p *Processor) enforceSmPolicyDecision(
 	}()
 
 	// Update SessionRule from decision
-	if err := smContext.ApplySessionRules(decision); err != nil {
+	if err := smContext.ApplySessionRules(decision, removedConditions...); err != nil {
 		return err
 	}
 
@@ -326,13 +327,13 @@ func stopWaitingAccessNetworkInfo(
 func (p *Processor) sendAccessNetworkInfoReport(
 	smContextRef string, pending *smf_context.PendingAccessNetworkInfo,
 ) {
-	updated, err := p.Consumer().SendSMPolicyAssociationUpdateByAccessNetworkInfo(
+	updated, removed, err := p.Consumer().SendSMPolicyAssociationUpdateByAccessNetworkInfo(
 		&pending.PcfProfile, pending.SmPolicyID, pending.Report)
 	if err != nil {
 		logger.PduSessLog.Errorf("Report access network information failed: %v", err)
 		return
 	}
-	p.enforceSmPolicyUpdateResponse(smContextRef, updated)
+	p.enforceSmPolicyUpdateResponse(smContextRef, updated, removed...)
 }
 
 func SendUpPathChgEventExposureNotification(

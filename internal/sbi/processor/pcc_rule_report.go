@@ -35,13 +35,13 @@ func (p *Processor) reportPccRuleFailures(
 	}
 	pcfProfile, smPolicyID, smContextRef := smContext.SelectedPCFProfile, smContext.SMPolicyID, smContext.Ref
 	go func() {
-		decision, err := p.Consumer().SendSMPolicyAssociationUpdateByRuleReports(
+		decision, removed, err := p.Consumer().SendSMPolicyAssociationUpdateByRuleReports(
 			&pcfProfile, smPolicyID, ruleReports)
 		if err != nil {
 			logger.PduSessLog.Errorf("Report PCC rule failures failed: %v", err)
 			return
 		}
-		p.enforceSmPolicyUpdateResponse(smContextRef, decision)
+		p.enforceSmPolicyUpdateResponse(smContextRef, decision, removed...)
 	}()
 }
 
@@ -50,7 +50,7 @@ func (p *Processor) reportPccRuleFailures(
 // report), as for an SM policy update notification. Nothing is done for an empty decision, which
 // the PCF returns when it does not update the policies (TS 29.512 clause 4.2.4.2, NOTE 5).
 func (p *Processor) enforceSmPolicyUpdateResponse(
-	smContextRef string, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+	smContextRef string, decision *models.Pcf_SMPolCtrl_SmPolicyDecision, removedConditions ...string,
 ) {
 	if decision == nil || reflect.ValueOf(*decision).IsZero() {
 		return
@@ -74,7 +74,7 @@ func (p *Processor) enforceSmPolicyUpdateResponse(
 
 	// The decision is enforced in any case, so that its other policies, e.g. the PCC rules it
 	// removes, apply even if some of its PCC rules fail again.
-	err := p.enforceSmPolicyDecision(smContext, decision)
+	err := p.enforceSmPolicyDecision(smContext, decision, removedConditions...)
 	var ruleErr *smf_context.PccRuleError
 	if !errors.As(err, &ruleErr) {
 		if err != nil {

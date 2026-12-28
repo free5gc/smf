@@ -68,7 +68,7 @@ func TestSendSMPolicyAssociationUpdateByUERequestModification(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			smPolicyDecision, err := consumer.SendSMPolicyAssociationUpdateByUERequestModification(
+			smPolicyDecision, _, err := consumer.SendSMPolicyAssociationUpdateByUERequestModification(
 				tc.smContext, tc.qosRules, tc.qosFlowDescs)
 
 			require.Equal(t, tc.smPolicyDecision, smPolicyDecision)

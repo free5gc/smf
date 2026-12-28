@@ -3,6 +3,7 @@ package util
 import (
 	"errors"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -10,6 +11,22 @@ import (
 )
 
 func BitRateTokbps(bitrate string) (uint64, error) {
+	return bitRateKbps(bitrate, false)
+}
+
+// TS 29.571 V17.11.0, Table 5.5.2-1: BitRate has decimal digits and a case-sensitive unit.
+var bitRatePattern = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)? (bps|Kbps|Mbps|Gbps|Tbps)$`)
+
+// PFCPBitRateKbps rounds MBR and GBR up to 40-bit kbps fields per TS 29.244
+// V17.10.0, 8.2.8 and 8.2.9. Keep the existing NAS conversion separate.
+func PFCPBitRateKbps(bitrate string) (uint64, error) {
+	if bitrate != "" && !bitRatePattern.MatchString(bitrate) {
+		return 0, errors.New("invalid bitrate format")
+	}
+	return bitRateKbps(bitrate, true)
+}
+
+func bitRateKbps(bitrate string, pfcp bool) (uint64, error) {
 	if bitrate == "" {
 		return 0, nil
 	}
@@ -34,7 +51,15 @@ func BitRateTokbps(bitrate string) (uint64, error) {
 	default:
 		return 0, errors.New("invalid bitrate unit")
 	}
-	kbps := new(big.Int).Quo(value.Num(), value.Denom())
+	kbps, remainder := new(big.Int).QuoRem(value.Num(), value.Denom(), new(big.Int))
+	if pfcp {
+		if remainder.Sign() != 0 {
+			kbps.Add(kbps, big.NewInt(1))
+		}
+		if kbps.BitLen() > 40 {
+			return 0, errors.New("bitrate exceeds 40 bits")
+		}
+	}
 	if !kbps.IsUint64() {
 		return 0, errors.New("bitrate exceeds uint64 range")
 	}
