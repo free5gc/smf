@@ -415,7 +415,10 @@ func TestAssociationSetupRecordsTheUPFunctionFeatures(t *testing.T) {
 		NodeIdType: pfcptype.NodeIdTypeIpv4Address, IP: net.ParseIP("198.51.100.10").To4(),
 	}, nil)
 	for _, features := range [][]byte{{0x10, 0x00}, nil} {
-		ies := []*ie.IE{ie.NewCause(ie.CauseRequestAccepted), ie.NewRecoveryTimeStamp(time.Now())}
+		ies := []*ie.IE{
+			ie.NewNodeIDHeuristic(upf.NodeID.String()),
+			ie.NewCause(ie.CauseRequestAccepted), ie.NewRecoveryTimeStamp(time.Now()),
+		}
 		if features != nil {
 			ies = append(ies, ie.NewUPFunctionFeatures(features...))
 		}
