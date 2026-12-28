@@ -896,6 +896,52 @@ func TestPolicyUpdateNotifyRemovalIsEnforcedWhenAnotherRuleFails(t *testing.T) {
 	}
 }
 
+func modifyUnsuccessfulTransfer(t *testing.T) []byte {
+	t.Helper()
+	transfer, err := ngapie.MarshalBinary(&ngapie.PDUSessionResourceModifyUnsuccessfulTransfer{
+		Cause: &ngapie.Cause{Choice: &ngapie.CauseRadioNetwork{
+			Value: ngapie.CauseRadioNetworkPresentUnspecified,
+		}},
+	})
+	require.NoError(t, err)
+	return transfer
+}
+
+func TestQosFlowModifyUnsuccessfulDecodeErrorPreservesPendingReports(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	// Leave a failure queued so the test detects even an unconditional drain
+	// that no longer has a new failure to report.
+	transfer := modifyUnsuccessfulTransfer(t)
+	require.NoError(t, smf_context.HandlePDUSessionResourceModifyUnsuccessfulTransfer(transfer, sm))
+	allocation := &smf_context.PolicyAllocation{
+		Done:     make(chan struct{}),
+		Rollback: &models.Pcf_SMPolCtrl_SmPolicyDecision{},
+	}
+	sm.PendingPolicyAllocation = allocation
+
+	for _, part := range []*multipart.RelatedContent{nil, related("N2", transfer[:1])} {
+		rec := ueQosModUpdateSMContext(t, p, sm, models.UpdateSmContextRequestBody{
+			JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+				N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL,
+				N2SmInfo:     &models.RefToBinaryData{ContentId: "N2"},
+			},
+			BinaryDataN2SmInformation: part,
+		})
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		var failure models.Smf_PDUSess_SmContextUpdateError
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &failure))
+		require.NotNil(t, failure.Error)
+		require.Equal(t, "N2_SM_ERROR", failure.Error.Cause)
+		require.Same(t, allocation, sm.PendingPolicyAllocation)
+	}
+	require.Equal(t, []models.Pcf_SMPolCtrl_RuleReport{{
+		PccRuleIds:  []string{ruleReportTestPccRule},
+		RuleStatus:  models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+		FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
+	}}, sm.TakeQosFlowFailureReports())
+	require.Empty(t, pcf.received())
+}
+
 // The AN rejects a whole PDU session resource modification (PDU Session Resource Modify
 // Unsuccessful Transfer, TS 38.413 clause 8.2.3.2): the PCC rules of the QoS flows to set up are
 // reported INACTIVE, those of the established QoS flows to modify ACTIVE, with their previous QoS
@@ -921,12 +967,7 @@ func TestQosFlowModifyUnsuccessfulIsReportedToPCF(t *testing.T) {
 	require.Equal(t, smf_context.QoSFlowToBeModify, sm.AdditionalQosFlows[2].State)
 	require.Equal(t, smf_context.QoSFlowUnset, sm.AdditionalQosFlows[newQFI].State)
 
-	transfer, err := ngapie.MarshalBinary(&ngapie.PDUSessionResourceModifyUnsuccessfulTransfer{
-		Cause: &ngapie.Cause{Choice: &ngapie.CauseRadioNetwork{
-			Value: ngapie.CauseRadioNetworkPresentUnspecified,
-		}},
-	})
-	require.NoError(t, err)
+	transfer := modifyUnsuccessfulTransfer(t)
 	rec := ueQosModUpdateSMContext(t, p, sm, models.UpdateSmContextRequestBody{
 		JsonData: &models.Smf_PDUSess_SmContextUpdateData{
 			N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL,

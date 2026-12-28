@@ -163,9 +163,14 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
 // is added or modified: an established QoS flow is kept by the AN with its previous parameters,
 // which are restored, and a new QoS flow is not set up (TS 38.413 clause 8.2.3.2).
 func HandlePDUSessionResourceModifyUnsuccessfulTransfer(b []byte, ctx *SMContext) error {
-	resourceModifyUnsuccessfulTransfer := ngapie.PDUSessionResourceModifyUnsuccessfulTransfer{}
+	// Decode the entire transfer, including the mandatory Cause (TS 38.413
+	// clause 9.3.4.17), before treating the modification as rejected.
+	var transfer ngapie.PDUSessionResourceModifyUnsuccessfulTransfer
+	if err := ngapie.UnmarshalBinary(b, &transfer); err != nil {
+		return err
+	}
+	logger.PduSessLog.Warnf("PDU Session Resource Modify Unsuccessful: %s", strNgapCause(transfer.Cause))
 
-	// The AN rejected the modification whatever the transfer holds.
 	for qfi, qosFlow := range ctx.AdditionalQosFlows {
 		switch qosFlow.State {
 		case QoSFlowToBeModify:
@@ -176,12 +181,6 @@ func HandlePDUSessionResourceModifyUnsuccessfulTransfer(b []byte, ctx *SMContext
 		}
 	}
 
-	if err := ngapie.UnmarshalBinary(b, &resourceModifyUnsuccessfulTransfer); err != nil {
-		return err
-	}
-	if cause := resourceModifyUnsuccessfulTransfer.Cause; cause != nil {
-		logger.PduSessLog.Warnf("PDU Session Resource Modify Unsuccessful: %s", strNgapCause(cause))
-	}
 	return nil
 }
 
