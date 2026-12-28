@@ -479,7 +479,9 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 		pfcpCause     uint8
 		ranAccepts    bool
 		updateSession bool
+		appOnly       bool
 	}{
+		{name: "AppID-only dedicated flow", pfcpCause: ie.CauseRequestAccepted, ranAccepts: true, appOnly: true},
 		{name: "RAN accepts the new QFI", pfcpCause: ie.CauseRequestAccepted, ranAccepts: true},
 		{
 			name: "PCF updates the session after success", pfcpCause: ie.CauseRequestAccepted,
@@ -535,6 +537,17 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 			sm.CommunicationClientApiPrefix = amf.URL
 
 			decision := ueQosModTestDecision()
+			if tc.appOnly {
+				old := factory.UERoutingConfig
+				t.Cleanup(func() { factory.UERoutingConfig = old })
+				factory.UERoutingConfig = &factory.RoutingConfig{PfdDatas: []*factory.PfdDataForApp{{
+					AppID: "edge", Pfds: []factory.PfdContent{{
+						FlowDescriptions: []string{decision.PccRules[id].FlowInfos[0].FlowDescription},
+					}},
+				}}}
+				decision.PccRules[id].FlowInfos = nil
+				decision.PccRules[id].AppId = "edge"
+			}
 			qos := decision.QosDecs[ueQosModTestQosID]
 			qos.Var5qi = 2
 			qos.GbrUl, qos.GbrDl = "1000 Kbps", ueQosModTestRate2M
@@ -573,10 +586,15 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 				command, ok := gsm.(*message.PDUSessModCmd)
 				require.True(t, ok, "expected a NAS PDU Session Modification Command")
 				require.Zero(t, command.PTI)
-				require.Len(t, command.AuthoQosRules.Rules, 1)
-				qfi := command.AuthoQosRules.Rules[0].QFI
-				require.Equal(t, sm.PCCRules[id].QFI, qfi)
+				qfi := sm.PCCRules[id].QFI
+				if tc.appOnly {
+					require.Nil(t, command.AuthoQosRules)
+				} else {
+					require.Len(t, command.AuthoQosRules.Rules, 1)
+					require.Equal(t, qfi, command.AuthoQosRules.Rules[0].QFI)
+				}
 				require.Len(t, command.AuthoQosFlowDescs.Descs, 1)
+				require.Equal(t, qfi, command.AuthoQosFlowDescs.Descs[0].QFI)
 				require.Equal(t, uint8(2), command.AuthoQosFlowDescs.Descs[0].FiveQI)
 
 				transferRsp := ngapie.PDUSessionResourceModifyResponseTransfer{}
@@ -648,7 +666,11 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("PCF did not receive a successful allocation report")
 			}
-			require.NotZero(t, sm.PCCRuleIDToQoSRuleID[id])
+			if tc.appOnly {
+				require.NotContains(t, sm.PCCRuleIDToQoSRuleID, id)
+			} else {
+				require.NotZero(t, sm.PCCRuleIDToQoSRuleID[id])
+			}
 			if tc.updateSession {
 				require.Eventually(t, func() bool {
 					sm.SMLock.Lock()

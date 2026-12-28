@@ -200,6 +200,29 @@ func (p *Processor) requestPolicyAllocation(sm *smf_context.SMContext, allocatio
 		}
 
 		allocation.RuleQFIs[id] = rule.QFI
+		if !seenQFI[rule.QFI] {
+			seenQFI[rule.QFI] = true
+			flows = append(flows, flow)
+			op := nasie.QFD_Create
+			if previous != nil && previous.State == smf_context.QoSFlowSet {
+				op = nasie.QFD_Mod
+			}
+			desc, descErr := flow.BuildNasQoSDesc(op)
+			if descErr != nil {
+				return descErr
+			}
+			descriptions.Descs = append(descriptions.Descs, desc)
+		}
+
+		// Local PFDs classify traffic in the UPF. Keep the flow description
+		// for the UE, but only signal a rule to withdraw old explicit filters.
+		if rule.IsAppIDOnly() {
+			if nasID != 0 {
+				rules.Rules = append(rules.Rules, nasie.QosRule{RuleId: nasID, OpCode: nasie.OpCode_DelExistingQosRule})
+			}
+			continue
+		}
+
 		operation := nasie.OpCode_ModifyReplaceAllPktFilters
 		if nasID == 0 {
 			allocated, err := sm.QoSRuleIDGenerator.Allocate()
@@ -219,27 +242,15 @@ func (p *Processor) requestPolicyAllocation(sm *smf_context.SMContext, allocatio
 		}
 		nasRule.RuleId = nasID
 		rules.Rules = append(rules.Rules, *nasRule)
-
-		if !seenQFI[rule.QFI] {
-			seenQFI[rule.QFI] = true
-			flows = append(flows, flow)
-			op := nasie.QFD_Create
-			if previous != nil && previous.State == smf_context.QoSFlowSet {
-				op = nasie.QFD_Mod
-			}
-			desc, descErr := flow.BuildNasQoSDesc(op)
-			if descErr != nil {
-				return descErr
-			}
-			descriptions.Descs = append(descriptions.Descs, desc)
-		}
 	}
 	if len(flows) == 0 {
 		p.finishPolicyAllocation(sm, false)
 		return nil
 	}
 
-	command.AuthoQosRules = rules
+	if len(rules.Rules) != 0 {
+		command.AuthoQosRules = rules
+	}
 	command.AuthoQosFlowDescs = descriptions
 	nas, err := command.MarshalBinary()
 	if err != nil {
@@ -274,7 +285,7 @@ func ruleAlreadyAllocated(
 	allocation *smf_context.PolicyAllocation, nasID uint8,
 ) bool {
 	old := allocation.PreviousRules[id]
-	if old == nil || old.QFI != rule.QFI || nasID == 0 ||
+	if old == nil || old.QFI != rule.QFI || (nasID == 0 && !rule.IsAppIDOnly()) ||
 		!reflect.DeepEqual(old.Pcf_SMPolCtrl_PccRule, rule.Pcf_SMPolCtrl_PccRule) {
 		return false
 	}
@@ -393,6 +404,11 @@ func (p *Processor) finishPolicyAllocation(sm *smf_context.SMContext, rollback b
 			delete(allocation.Rollback.PccRules, id)
 			if nasID != 0 {
 				sm.PCCRuleIDToQoSRuleID[id] = nasID
+			} else if rule := sm.PCCRules[id]; rule != nil && rule.IsAppIDOnly() {
+				if previousID := sm.PCCRuleIDToQoSRuleID[id]; previousID != 0 {
+					sm.QoSRuleIDGenerator.FreeID(int64(previousID))
+					delete(sm.PCCRuleIDToQoSRuleID, id)
+				}
 			}
 			confirmed = append(confirmed, id)
 		} else if nasID != 0 {
