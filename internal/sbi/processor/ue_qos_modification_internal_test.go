@@ -459,3 +459,47 @@ func TestUERequestedQosFlowBuffersWhileUserPlaneDeactivated(t *testing.T) {
 	require.Equal(t, uint32(0x43), header.TEID)
 	require.Equal(t, net.ParseIP("10.100.0.6").To4(), header.IPv4Address.To4())
 }
+
+func TestAppIDOnlyQoSRuleModification(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	old := factory.UERoutingConfig
+	t.Cleanup(func() { factory.UERoutingConfig = old })
+	factory.UERoutingConfig = &factory.RoutingConfig{PfdDatas: []*factory.PfdDataForApp{{
+		AppID: "edge", Pfds: []factory.PfdContent{{FlowDescriptions: []string{"permit out 6 from 192.0.2.1 443 to any"}}},
+	}}}
+
+	const app = `{"pccRules":{"app":{"pccRuleId":"app","appId":"edge","precedence":10,"refQosData":["QosId-2"]}}}`
+	const explicit = `{"pccRules":{"app":{"pccRuleId":"app","precedence":10,"refQosData":["QosId-2"],
+		"flowInfos":[{"flowDescription":"permit out 6 from 192.0.2.1/32 443 to assigned","flowDirection":"BIDIRECTIONAL"}]}}}`
+	modify := func(decision string) *nasie.QosRules {
+		t.Helper()
+		pcf.answer(decision)
+		req := ueQosModTestRequest()
+		req.PDUSessId = uint8(sm.PDUSessionID)
+		cmd, err := p.HandlePDUSessionModificationRequest(sm, req)
+		require.NoError(t, err)
+		wire, err := cmd.MarshalBinary()
+		require.NoError(t, err)
+		decoded, err := message.ParseGSM(wire)
+		require.NoError(t, err)
+		return decoded.(*message.PDUSessModCmd).AuthoQosRules
+	}
+
+	require.Nil(t, modify(app))
+	require.Contains(t, sm.PCCRules, "app")
+	require.NotContains(t, sm.PCCRuleIDToQoSRuleID, "app")
+	require.Nil(t, modify(app))
+	created := modify(explicit)
+	require.NotNil(t, created)
+	require.Len(t, created.Rules, 1)
+	require.Equal(t, nasie.OpCode_CreateNewQosRule, created.Rules[0].OpCode)
+	require.NotEmpty(t, created.Rules[0].PktFilterList)
+	deleted := modify(app)
+	require.NotNil(t, deleted)
+	require.Len(t, deleted.Rules, 1)
+	require.Equal(t, nasie.OpCode_DelExistingQosRule, deleted.Rules[0].OpCode)
+	require.Equal(t, created.Rules[0].RuleId, deleted.Rules[0].RuleId)
+	require.NotContains(t, sm.PCCRuleIDToQoSRuleID, "app")
+	require.Nil(t, modify(`{"pccRules":{"app":null}}`))
+	require.NotContains(t, sm.PCCRules, "app")
+}

@@ -166,6 +166,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 	authQoSRules := []nasie.QosRule{}
 	authQoSFlowDesc := reqQoSFlowDescs
 
+	var deleted []string
 	for id, pccModel := range smPolicyDecision.PccRules {
 		pccRule := smCtx.PCCRules[id]
 		if pccRule == nil {
@@ -176,22 +177,32 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 			continue
 		}
 
+		// Only a previously signaled rule needs a delete when its PCC rule
+		// disappears or switches from explicit filters to an AppID.
+		ruleID, hasRuleID := prevQoSRuleIDs[id]
+		if pccModel == nil || pccRule.IsAppIDOnly() {
+			if hasRuleID {
+				authQoSRules = append(authQoSRules, nasie.QosRule{
+					RuleId: ruleID, OpCode: nasie.OpCode_DelExistingQosRule,
+				})
+				deleted = append(deleted, id)
+			}
+			continue
+		}
+
 		opCode, opCodeFromReq := nasie.QosRuleOpCode(0), false
-		if qosRuleID, ok := prevQoSRuleIDs[id]; ok {
+		if hasRuleID {
 			for _, reqRule := range reqQoSRules.Rules {
-				if reqRule.RuleId == qosRuleID {
+				if reqRule.RuleId == ruleID {
 					opCode = reqRule.OpCode
 					opCodeFromReq = true
 					break
 				}
 			}
 		}
-		if pccModel == nil {
-			opCode = nasie.OpCode_DelExistingQosRule
-			opCodeFromReq = true
-		}
 		if !opCodeFromReq {
-			if _, existed := prevPccRules[id]; existed {
+			// An AppID-only rule gaining explicit filters needs a new NAS rule.
+			if hasRuleID {
 				opCode = nasie.OpCode_ModifyReplaceAllPktFilters
 			} else {
 				opCode = nasie.OpCode_CreateNewQosRule
@@ -207,11 +218,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 			}
 		}
 
-		ruleID, hasRuleID := prevQoSRuleIDs[id]
 		if !hasRuleID {
-			if opCode != nasie.OpCode_CreateNewQosRule {
-				return nil, fmt.Errorf("missing QoS rule id for PCCRule[%s]", id)
-			}
 			if smCtx.QoSRuleIDGenerator == nil {
 				return nil, fmt.Errorf("QoS rule id generator not initialized")
 			}
@@ -236,6 +243,11 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 		authQoSRules = append(authQoSRules, *rule)
 	}
 
+	// Avoid reusing a deleted rule ID in the same modification command.
+	for _, id := range deleted {
+		smCtx.QoSRuleIDGenerator.FreeID(int64(prevQoSRuleIDs[id]))
+		delete(smCtx.PCCRuleIDToQoSRuleID, id)
+	}
 	if len(authQoSRules) > 0 {
 		rsp.AuthoQosRules = &nasie.QosRules{Rules: authQoSRules}
 	}

@@ -49,11 +49,21 @@ func compilePathQoS(c *SMContext, precedence uint32, bindings []PathQoSBinding) 
 		if binding.Precedence != 0 {
 			priority = binding.Precedence
 		}
+		defaultQFI := c.SelectedSessionRule().DefQosQFI
 		for direction, list := range filters {
+			directionalProfile := profile
+			ambr := binding.QFI == defaultQFI || !isGBRFlow(binding.QosData)
+			if direction == 0 && binding.defaultUplink {
+				directionalProfile, err = flowQERProfile(c, defaultQFI, nil)
+				if err != nil {
+					return plan, err
+				}
+				ambr = true
+			}
 			for _, filter := range list {
 				plan[direction] = append(plan[direction], pathQoSRule{
-					filter: filter, precedence: priority, profile: profile,
-					ambr: binding.QFI == c.SelectedSessionRule().DefQosQFI || !isGBRFlow(binding.QosData), charging: charging,
+					filter: filter, precedence: priority, profile: directionalProfile,
+					ambr: ambr, charging: charging,
 				})
 			}
 		}

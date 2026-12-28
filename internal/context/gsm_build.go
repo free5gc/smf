@@ -60,9 +60,9 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	}
 
 	for _, pccRule := range smContext.PCCRules {
-		// QFI = 0 is ignored because it is invalid QFI
-		// If real UE receives QFI = 0, it will be rejected by NAS. Then the session will be released.
-		if pccRule.QFI == 0 {
+		// TS 24.501 6.2.5.1.1.2: a non-default QoS rule needs a valid QFI
+		// and packet filters. Local PFDs supply filters only to the UPF.
+		if pccRule.QFI == 0 || pccRule.IsAppIDOnly() {
 			continue
 		}
 		if qosRule, err1 := pccRule.BuildNasQoSRule(smContext,

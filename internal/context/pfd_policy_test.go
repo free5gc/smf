@@ -7,6 +7,7 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 
+	nasMessage "github.com/free5gc/nas/message"
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	pfcp "github.com/free5gc/smf/internal/pfcp/message"
@@ -117,6 +118,79 @@ func TestPFDInvalidReplacementKeepsInstalledRule(t *testing.T) {
 			require.Equal(t, models.Pcf_SMPolCtrl_FailureCode_APP_ID_ERR, report.RuleReports[0].FailureCode)
 			require.Same(t, installed, sm.PCCRules[id])
 			require.Empty(t, sm.DataPathToBeRemoved)
+		})
+	}
+}
+
+func TestPFDAppIDOnlyQoSMapping(t *testing.T) {
+	old := factory.UERoutingConfig
+	t.Cleanup(func() { factory.UERoutingConfig = old })
+	factory.UERoutingConfig = &factory.RoutingConfig{PfdDatas: []*factory.PfdDataForApp{{
+		AppID: "edge", Pfds: []factory.PfdContent{{FlowDescriptions: []string{
+			"permit out 6 from 192.0.2.1 80 to any",
+			"permit out 6 from 192.0.2.1 443 to any",
+		}}},
+	}}}
+	for _, tc := range []struct {
+		name string
+		qos  *models.Pcf_SMPolCtrl_QosData
+	}{
+		{"default", nil},
+		{"dedicated", &models.Pcf_SMPolCtrl_QosData{QosId: "q", Var5qi: 9}},
+		{"reflective", &models.Pcf_SMPolCtrl_QosData{QosId: "q", Var5qi: 9, ReflectiveQos: true}},
+		{"GBR", &models.Pcf_SMPolCtrl_QosData{
+			QosId: "q", Var5qi: 1, GbrUl: "5 Mbps", GbrDl: "5 Mbps", MaxbrUl: "10 Mbps", MaxbrDl: "20 Mbps",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := newTIPolicyContext(t)
+			sm.Pti = 1
+			rule := &models.Pcf_SMPolCtrl_PccRule{PccRuleId: "app", AppId: "edge", Precedence: 10}
+			decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+				PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{"app": rule},
+			}
+			if tc.qos != nil {
+				rule.RefQosData = []string{tc.qos.QosId}
+				decision.QosDecs = map[string]*models.Pcf_SMPolCtrl_QosData{tc.qos.QosId: tc.qos}
+			}
+			require.NoError(t, sm.ApplyPccRules(decision))
+			wire, err := smf_context.BuildGSMPDUSessionEstablishmentAccept(sm)
+			require.NoError(t, err)
+			gsm, err := nasMessage.ParseGSM(wire)
+			require.NoError(t, err)
+			accept := gsm.(*nasMessage.PDUSessEstAccept)
+			require.Len(t, accept.AuthoQosRules.Rules, 1)
+			require.True(t, accept.AuthoQosRules.Rules[0].IsDefaultDQR)
+			require.NotEmpty(t, accept.AuthoQosRules.Rules[0].PktFilterList)
+			require.NotContains(t, sm.PCCRuleIDToQoSRuleID, rule.PccRuleId)
+
+			ul := sm.SelectedSessionRule().DefQosQFI
+			dl := sm.PCCRules["app"].QFI
+			if tc.qos != nil {
+				require.NotEqual(t, ul, dl)
+				require.Len(t, accept.AuthoQosFlowDescs.Descs, 2)
+				require.Equal(t, dl, accept.AuthoQosFlowDescs.Descs[1].QFI)
+				if tc.qos.ReflectiveQos {
+					ul = dl
+				}
+			}
+			for node := sm.PCCRules["app"].Datapath.FirstDPNode; node != nil; node = node.Next() {
+				for tunnel, want := range map[*smf_context.GTPTunnel]uint8{node.UpLinkTunnel: ul, node.DownLinkTunnel: dl} {
+					require.Len(t, tunnel.PDRs(), 2)
+					for _, pdr := range tunnel.PDRs() {
+						var qfis []uint8
+						for _, qer := range pdr.QER {
+							if qer.QFI != nil {
+								qfis = append(qfis, qer.QFI.QFI)
+							}
+						}
+						require.Equal(t, []uint8{want}, qfis)
+						if want == sm.SelectedSessionRule().DefQosQFI {
+							require.Len(t, pdr.QER, 2, "default flow also needs Session-AMBR")
+						}
+					}
+				}
+			}
 		})
 	}
 }

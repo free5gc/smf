@@ -672,6 +672,20 @@ func (c *SMContext) pccRuleUpPath(param *UPFSelectionParams) UPPath {
 	return GetUserPlaneInformation().GetDefaultUserPlanePathByDNN(param)
 }
 
+func (r *PCCRule) pathQoSBinding(c *SMContext, qos *models.Pcf_SMPolCtrl_QosData) PathQoSBinding {
+	defaultQFI := c.SelectedSessionRule().DefQosQFI
+	qfi := r.QFI
+	if r.RefQosDataID() == "" {
+		qfi = defaultQFI
+	}
+	// TS 23.501 5.7.1.5 NOTE 1: without a signaled rule or reflective QoS,
+	// the UE sends this application's uplink traffic on the default flow.
+	return PathQoSBinding{
+		QFI: qfi, QosData: qos,
+		defaultUplink: r.IsAppIDOnly() && qfi != defaultQFI && qos != nil && !qos.ReflectiveQos,
+	}
+}
+
 func (c *SMContext) CreatePccRuleDataPath(pccRule *PCCRule,
 	tcData *TrafficControlData, qosData *models.Pcf_SMPolCtrl_QosData,
 	chgData *models.Pcf_SMPolCtrl_ChargingData, pduChgDatas []*models.Pcf_SMPolCtrl_ChargingData,
@@ -701,17 +715,13 @@ func (c *SMContext) CreatePccRuleDataPath(pccRule *PCCRule,
 		createdDataPath.IsDefaultPath = true
 	}
 
-	qfi := pccRule.QFI
-	if pccRule.RefQosDataID() == "" {
-		qfi = c.SelectedSessionRule().DefQosQFI
-	}
-	binding := PathQoSBinding{QFI: qfi, QosData: qosData}
+	binding := pccRule.pathQoSBinding(c, qosData)
 	if err := createdDataPath.ActivateTunnelAndPDR(c, uint32(pccRule.Precedence), binding); err != nil {
 		// The rules of the partly activated data path are not to be provided to the UPF.
 		c.releaseDataPath(createdDataPath)
 		return err
 	}
-	pccRule.SetQFI(qfi)
+	pccRule.SetQFI(binding.QFI)
 	c.Tunnel.AddDataPath(createdDataPath)
 	pccRule.Datapath = createdDataPath
 	pccRule.AddDataPathForwardingParameters(c, &targetRoute)
@@ -757,15 +767,11 @@ func (c *SMContext) CreateDcPccRuleDataPathOnDcTunnel(pccRule *PCCRule,
 		createdDataPath.IsDefaultPath = true
 	}
 
-	qfi := pccRule.QFI
-	if pccRule.RefQosDataID() == "" {
-		qfi = c.SelectedSessionRule().DefQosQFI
-	}
-	binding := PathQoSBinding{QFI: qfi, QosData: qosData}
+	binding := pccRule.pathQoSBinding(c, qosData)
 	if err := createdDataPath.ActivateDcTunnelAndPDR(c, uint32(pccRule.Precedence), binding); err != nil {
 		return err
 	}
-	pccRule.SetQFI(qfi)
+	pccRule.SetQFI(binding.QFI)
 	c.DCTunnel.AddDataPath(createdDataPath)
 	pccRule.Datapath = createdDataPath
 	pccRule.AddDataPathForwardingParametersOnDcTunnel(c, &targetRoute)

@@ -68,6 +68,11 @@ func NewPCCRule(mPcc *models.Pcf_SMPolCtrl_PccRule) *PCCRule {
 	}
 }
 
+// IsAppIDOnly identifies rules whose classifiers are resolved locally for the UPF.
+func (r *PCCRule) IsAppIDOnly() bool {
+	return r.AppId != "" && len(r.FlowInfos) == 0
+}
+
 func (r *PCCRule) FlowDescription() string {
 	if len(r.FlowInfos) > 0 {
 		return r.FlowInfos[0].FlowDescription
@@ -105,7 +110,7 @@ func (r *PCCRule) RefTcDataID() string {
 
 func (r *PCCRule) IdentifyChargingLevel() (ChargingLevel, error) {
 	// An AppID-only rule selects application traffic and has no explicit filter to decode.
-	if len(r.FlowInfos) == 0 && r.AppId != "" {
+	if r.IsAppIDOnly() {
 		return FlowCharging, nil
 	}
 	dlIPFilterRule, err := flowdesc.Decode(r.FlowDescription())
