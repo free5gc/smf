@@ -71,6 +71,8 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
 	smPolicyData := models.Pcf_SMPolCtrl_SmPolicyContextData{}
 
 	smPolicyData.Supi = smContext.Supi
+	smPolicyData.Gpsi = smContext.Gpsi
+	smPolicyData.Pei = smContext.Pei
 	smPolicyData.PduSessionId = smContext.PDUSessionID
 	smPolicyData.NotificationUri = fmt.Sprintf("%s://%s:%d/nsmf-callback/v1/sm-policies/%s",
 		smf_context.GetSelf().URIScheme,

@@ -110,7 +110,6 @@ type SMContext struct {
 
 	UnauthenticatedSupi bool
 
-	Pei          string
 	Identifier   string
 	PDUSessionID int32
 
