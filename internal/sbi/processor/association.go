@@ -380,6 +380,7 @@ func (p *Processor) requestAMFToReleasePDUResources(
 			return true, true
 		case models.Amf_Comm_N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED:
 			// wait for N2 PDU Session Release Response
+			smContext.ReleaseCommandSent = true
 			smContext.SetState(smf_context.InActivePending)
 		default:
 			// other causes are unexpected.

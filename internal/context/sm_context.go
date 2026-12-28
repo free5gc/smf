@@ -268,6 +268,8 @@ type SMContext struct {
 	T3591 *Timer
 	// T3592 is PDU SESSION RELEASE COMMAND timer
 	T3592 *Timer
+	// ReleaseCommandSent tracks N1 release independently of T3592, which can be disabled.
+	ReleaseCommandSent bool
 
 	// lock
 	SMLock sync.Mutex
