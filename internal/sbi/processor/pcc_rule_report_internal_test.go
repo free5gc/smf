@@ -956,3 +956,63 @@ func TestQosFlowModifyUnsuccessfulIsReportedToPCF(t *testing.T) {
 	require.Equal(t, previous, sm.AdditionalQosFlows[2].QoSProfile)
 	require.Equal(t, previous, sm.QosDatas[ruleReportTestQosID])
 }
+
+// TS 29.512 V17.18.0, 4.2.4.2 and 4.2.6.3.2.1: a PCF response can
+// omit, replace or explicitly remove the condition of an installed rule.
+func TestSessionRuleConditionResponse(t *testing.T) {
+	for _, route := range []string{"UE", "access", "rules", "success"} {
+		t.Run(route, func(t *testing.T) {
+			p, sm, pcf := newRuleReportTestSession(t)
+			sm.SelectedSessionRule().RefCondData = "old"
+			for _, tc := range []struct{ attr, want, marker string }{
+				{"", "old", "first"}, {`,"refCondData":"new"`, "new", "second"}, {`,"refCondData":null`, "", "third"},
+			} {
+				pcf.answer(`{"sessRules":{"SessRuleId-1":{"sessRuleId":"SessRuleId-1","refUmData":"` +
+					tc.marker + `"` + tc.attr + `}}}`)
+				switch route {
+				case "UE":
+					_, err := p.HandlePDUSessionModificationRequest(sm, ueQosModTestRequest())
+					require.NoError(t, err)
+				case "access":
+					p.sendAccessNetworkInfoReport(sm.Ref, &smf_context.PendingAccessNetworkInfo{
+						PcfProfile: sm.SelectedPCFProfile, SmPolicyID: sm.SMPolicyID,
+						Report: &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{},
+					})
+				case "success":
+					// TS 29.512 V17.18.0, 4.2.4.14: report the confirmed rule as ACTIVE.
+					sm.SMLock.Lock()
+					sm.PendingPolicyAllocation = &smf_context.PolicyAllocation{
+						RuleQFIs: map[string]uint8{ruleReportTestPccRule: 2},
+						Outcomes: map[string]bool{ruleReportTestPccRule: true},
+						Rollback: &models.Pcf_SMPolCtrl_SmPolicyDecision{}, Done: make(chan struct{}),
+					}
+					p.finishPolicyAllocation(sm, false)
+					sm.SMLock.Unlock()
+				case "rules":
+					p.reportPccRuleFailures(sm, []models.Pcf_SMPolCtrl_RuleReport{{
+						PccRuleIds: []string{ruleReportTestPccRule}, RuleStatus: models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
+						FailureCode: models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID,
+					}})
+				}
+				require.Eventually(t, func() bool {
+					sm.SMLock.Lock()
+					defer sm.SMLock.Unlock()
+					return sm.SelectedSessionRule().RefUmData == tc.marker
+				}, time.Second, time.Millisecond)
+				require.Equal(t, tc.want, sm.SelectedSessionRule().RefCondData)
+			}
+			require.Len(t, pcf.received(), 3)
+		})
+	}
+}
+
+// TS 29.512 V17.18.0, 4.2.4.21: a failed modification retains the active rule.
+func TestSessionAMBRInvalidUEResponse(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	previous := sm.SelectedSessionRule().AuthSessAmbr
+	pcf.answer(`{"sessRules":{"SessRuleId-1":{"sessRuleId":"SessRuleId-1",
+ "authSessAmbr":{"uplink":"1 mbps","downlink":"2 Mbps"}}}}`)
+	_, err := p.HandlePDUSessionModificationRequest(sm, ueQosModTestRequest())
+	require.ErrorContains(t, err, "uplink Session-AMBR")
+	require.Equal(t, previous, sm.SelectedSessionRule().AuthSessAmbr)
+}

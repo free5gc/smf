@@ -8,6 +8,7 @@ import (
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
+	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
 )
 
@@ -63,7 +64,7 @@ func (s *Server) HTTPSmPolicyUpdateNotification(c *gin.Context) {
 	}
 
 	smContextRef := c.Params.ByName("smContextRef")
-	s.Processor().HandleSMPolicyUpdateNotify(c, request, smContextRef)
+	s.Processor().HandleSMPolicyUpdateNotify(c, request, smContextRef, smf_context.RemovedSessionConditions(reqBody)...)
 }
 
 func (s *Server) SmPolicyControlTerminationRequestNotification(c *gin.Context) {

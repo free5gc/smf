@@ -78,13 +78,14 @@ func TestSendSMPolicyAssociationUpdateByAccessNetworkInfo(t *testing.T) {
 		ServingNetwork: &models.PlmnIdNid{Mcc: "208", Mnc: "93"},
 		UeTimeZone:     "+08:00",
 	}
-	decision, err := c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(&aniTestPcfProfile, aniTestSmPolicyID, report)
+	decision, _, err := c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(&aniTestPcfProfile, aniTestSmPolicyID, report)
 	require.NoError(t, err)
 	require.True(t, gock.IsDone())
 	require.Equal(t, *report, got)
 	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyDecision{}, decision, "the PCF did not update the policies")
 
-	_, err = c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(&models.Nrf_NFDisc_NFProfile{}, aniTestSmPolicyID, report)
+	_, _, err = c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(
+		&models.Nrf_NFDisc_NFProfile{}, aniTestSmPolicyID, report)
 	require.Error(t, err, "no PCF selected")
 }
 
@@ -177,4 +178,24 @@ func TestRequestAccessNetworkInfo(t *testing.T) {
 	_, _, err = c.RequestAccessNetworkInfo(&models.Nrf_NFDisc_NFProfile{}, "imsi-208930000001241", "",
 		smf_context.AccessNetworkInfo{TimeZone: true})
 	require.Error(t, err, "no AMF event exposure service")
+}
+
+// TS 29.512 V17.18.0, 4.2.4.2: a rejected request carries no policy decision.
+func TestSMPolicyResponseRejected(t *testing.T) {
+	c := newAniTestConsumer(t)
+	openapi.InterceptInnerHttp2Client(t, false)
+	gock.Flush()
+	t.Cleanup(gock.Off)
+	gock.New(aniTestPcfURL + factory.PcfSmpolicycontrolUriPrefix).Post("/sm-policies/" + aniTestSmPolicyID + "/update").
+		Reply(http.StatusBadRequest).JSON(models.ProblemDetails{Cause: "ERROR_TRIGGER_EVENT", Status: 400})
+	decision, removed, err := c.SendSMPolicyAssociationUpdateByAccessNetworkInfo(
+		&aniTestPcfProfile, aniTestSmPolicyID, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{})
+	var apiErr openapi.GenericOpenAPIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusBadRequest, apiErr.ErrorStatus)
+	var details models.ProblemDetails
+	require.NoError(t, json.Unmarshal(apiErr.Body(), &details))
+	require.Equal(t, "ERROR_TRIGGER_EVENT", details.Cause)
+	require.Nil(t, decision)
+	require.Empty(t, removed)
 }

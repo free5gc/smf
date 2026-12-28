@@ -1,11 +1,16 @@
 package context
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
+	"github.com/free5gc/smf/internal/util"
 	"github.com/free5gc/smf/pkg/factory"
 )
 
@@ -19,13 +24,62 @@ func (c *SMContext) SelectedSessionRule() *SessionRule {
 	return c.SessionRules[c.SelectedSessionRuleID]
 }
 
+// RemovedSessionConditions preserves explicit nulls lost by the generated string
+// field. TS 29.512 V17.18.0, 4.2.3.2 and 4.2.4.2: notifications wrap the
+// decision, while successful update responses carry the decision directly.
+func RemovedSessionConditions(body []byte) []string {
+	if !bytes.Contains(body, []byte("null")) {
+		return nil
+	}
+	type decision struct {
+		Rules map[string]struct {
+			Condition json.RawMessage `json:"refCondData"`
+		} `json:"sessRules"`
+	}
+	var raw struct {
+		decision
+		Notification *decision `json:"smPolicyDecision"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil
+	}
+	rules := raw.Rules
+	if raw.Notification != nil {
+		rules = raw.Notification.Rules
+	}
+	var removed []string
+	for id, rule := range rules {
+		if string(rule.Condition) == "null" {
+			removed = append(removed, id)
+		}
+	}
+	return removed
+}
+
 func (c *SMContext) ApplySessionRules(
-	decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+	decision *models.Pcf_SMPolCtrl_SmPolicyDecision, removedConditions ...string,
 ) error {
 	if decision == nil {
 		return fmt.Errorf("SmPolicyDecision is nil")
 	}
 
+	// TS 29.512 V17.18.0, 4.2.4.21: preserve the active rule when a
+	// replacement rate is invalid, including in UE-initiated policy updates.
+	var rates map[string]*pfcptype.MBR
+	if len(c.AMBRQerMap) != 0 && len(decision.SessRules) != 0 {
+		rates = make(map[string]*pfcptype.MBR)
+		for id, rule := range decision.SessRules {
+			if rule == nil || rule.AuthSessAmbr == nil {
+				continue
+			}
+			mbr, err := sessionAMBR(rule.AuthSessAmbr)
+			if err != nil {
+				return err
+			}
+			rates[id] = mbr
+		}
+	}
+	previousID := c.SelectedSessionRuleID
 	for id, r := range decision.SessRules {
 		if r == nil {
 			c.Log.Debugf("Delete SessionRule[%s]", id)
@@ -33,7 +87,26 @@ func (c *SMContext) ApplySessionRules(
 		} else {
 			if origRule, ok := c.SessionRules[id]; ok {
 				c.Log.Debugf("Modify SessionRule[%s]: %+v", id, r)
-				origRule.Pcf_SMPolCtrl_SessionRule = r
+				// TS 29.512 V17.18.0, 4.2.6.3.1 and Table 5.6.2.7-1: a partial
+				// change retains omitted QoS parameters and policy references.
+				updated := *r
+				if updated.AuthSessAmbr == nil {
+					updated.AuthSessAmbr = origRule.AuthSessAmbr
+				}
+				if updated.AuthDefQos == nil {
+					updated.AuthDefQos = origRule.AuthDefQos
+				}
+				if updated.RefUmData == "" {
+					updated.RefUmData = origRule.RefUmData
+				}
+				if updated.RefUmN3gData == "" {
+					updated.RefUmN3gData = origRule.RefUmN3gData
+				}
+				// TS 29.512 V17.18.0, 4.2.6.3.2.1: only explicit null removes the condition.
+				if updated.RefCondData == "" && !slices.Contains(removedConditions, id) {
+					updated.RefCondData = origRule.RefCondData
+				}
+				origRule.Pcf_SMPolCtrl_SessionRule = &updated
 			} else {
 				c.Log.Debugf("Install SessionRule[%s]: %+v", id, r)
 				c.SessionRules[id] = NewSessionRule(r)
@@ -54,8 +127,62 @@ func (c *SMContext) ApplySessionRules(
 		}
 	}
 
-	// TODO: need update default data path if SessionRule changed
+	if rates != nil {
+		mbr := rates[c.SelectedSessionRuleID]
+		if mbr == nil && previousID != c.SelectedSessionRuleID {
+			var err error
+			mbr, err = sessionAMBR(c.SelectedSessionRule().AuthSessAmbr)
+			if err != nil {
+				return err
+			}
+		}
+		if mbr != nil {
+			c.updateSessionAMBR(*mbr)
+		}
+	}
 	return nil
+}
+
+// TS 29.244 V17.10.0, Table 7.5.4.5-1 and 8.2.8: the shared non-GBR QER
+// carries Session-AMBR in kbps. Its ID is local to each PFCP session.
+func sessionAMBR(rate *models.Ambr) (*pfcptype.MBR, error) {
+	if rate == nil || rate.Uplink == "" || rate.Downlink == "" {
+		return nil, fmt.Errorf("missing Session-AMBR rate")
+	}
+	ul, err := util.PFCPBitRateKbps(rate.Uplink)
+	if err != nil {
+		return nil, fmt.Errorf("uplink Session-AMBR: %w", err)
+	}
+	dl, err := util.PFCPBitRateKbps(rate.Downlink)
+	if err != nil {
+		return nil, fmt.Errorf("downlink Session-AMBR: %w", err)
+	}
+	return &pfcptype.MBR{ULMBR: ul, DLMBR: dl}, nil
+}
+
+// TS 29.244 V17.10.0 Table 7.5.4.1-1: update only changed, established QERs.
+func (c *SMContext) updateSessionAMBR(mbr pfcptype.MBR) {
+	for _, session := range c.PFCPContext {
+		upf := session.UPF
+		if upf == nil {
+			continue
+		}
+		id, ok := c.AMBRQerMap[upf.GetUUID()]
+		if !ok {
+			continue
+		}
+		qer := upf.GetQERById(id)
+		if qer == nil || qer.State == RULE_REMOVE {
+			continue
+		}
+		if qer.MBR != nil && *qer.MBR == mbr {
+			continue
+		}
+		qer.MBR = &pfcptype.MBR{ULMBR: mbr.ULMBR, DLMBR: mbr.DLMBR}
+		if qer.State == RULE_CREATE {
+			qer.State = RULE_UPDATE
+		}
+	}
 }
 
 func (c *SMContext) AddQosFlow(qfi uint8, qos *models.Pcf_SMPolCtrl_QosData) {

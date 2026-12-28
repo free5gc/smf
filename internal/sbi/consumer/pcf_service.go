@@ -3,6 +3,7 @@ package consumer
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"regexp"
@@ -134,7 +135,7 @@ func (s *npcfService) extractSMPolicyIDFromLocation(location string) string {
 func (s *npcfService) SendSMPolicyAssociationUpdateByUERequestModification(
 	smContext *smf_context.SMContext,
 	qosRules nasie.QosRules, qosFlowDescs nasie.QosFlowDescs,
-) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, []string, error) {
 	updateSMPolicy := models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{}
 
 	hasQoSRules := len(qosRules.Rules) > 0
@@ -143,7 +144,7 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByUERequestModification(
 	if !hasQoSRules && !hasQoSFlowDescs {
 		// No UE-initiated resource request; update without RES_MO_RE.
 	} else if !hasQoSRules {
-		return nil, errors.New("QoS rules missing for UE-initiated request")
+		return nil, nil, errors.New("QoS rules missing for UE-initiated request")
 	} else {
 		// UE SHOULD only create ONE QoS Flow in a request (TS 24.501 6.4.2.2)
 		rule := qosRules.Rules[0]
@@ -167,13 +168,13 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByUERequestModification(
 		case nasie.OpCode_ModifyWoModifyingPktFilters:
 			ruleOp = models.Pcf_SMPolCtrl_RuleOperation_MODIFY_PCC_RULE_WITHOUT_MODIFY_PACKET_FILTERS
 		default:
-			return nil, errors.New("QoS Rule Operation Unknown")
+			return nil, nil, errors.New("QoS Rule Operation Unknown")
 		}
 
 		requiresFlowDesc := rule.OpCode == nasie.OpCode_CreateNewQosRule ||
 			rule.OpCode == nasie.OpCode_ModifyWoModifyingPktFilters
 		if requiresFlowDesc && flowDesc == nil {
-			return nil, errors.New("QoS flow description required for QoS rule operation")
+			return nil, nil, errors.New("QoS flow description required for QoS rule operation")
 		}
 
 		updateSMPolicy.RepPolicyCtrlReqTriggers = []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
@@ -202,13 +203,13 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByUERequestModification(
 		}
 	}
 
-	return s.updateSMPolicyAssociation(smContext.SMPolicyID, &smContext.SelectedPCFProfile, &updateSMPolicy)
+	return sendSMPolicyUpdate(&smContext.SelectedPCFProfile, smContext.SMPolicyID, &updateSMPolicy)
 }
 
 func (s *npcfService) ReportSuccessfulResourceAllocation(
 	policyID string, profile *models.Nrf_NFDisc_NFProfile, ruleIDs []string,
-) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
-	return s.updateSMPolicyAssociation(policyID, profile, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, []string, error) {
+	return sendSMPolicyUpdate(profile, policyID, &models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
 		RepPolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
 			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO,
 		},
@@ -217,31 +218,6 @@ func (s *npcfService) ReportSuccessfulResourceAllocation(
 			RuleStatus: models.Pcf_SMPolCtrl_RuleStatus_ACTIVE,
 		}},
 	})
-}
-
-func (s *npcfService) updateSMPolicyAssociation(
-	policyID string, profile *models.Nrf_NFDisc_NFProfile, update *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
-) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
-	ctx, _, err := smf_context.GetSelf().
-		GetTokenCtxForNFInstance(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
-			models.Nrf_NFMgmt_NFType_PCF, profile.NfInstanceId)
-	if err != nil {
-		return nil, err
-	}
-	pcfURI := util.SearchNFServiceUri(profile, models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL)
-	client := s.getSMPolicyControlClient(pcfURI)
-	if client == nil {
-		return nil, fmt.Errorf("SM Policy Control PCF API root unavailable")
-	}
-	request := &SMPolCtrl.UpdateSMPolicyRequest{SmPolicyId: &policyID, RequestBody: update}
-	response, err := client.IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx, request)
-	if err != nil {
-		return nil, fmt.Errorf("update sm policy [%s] association failed: %w", policyID, err)
-	}
-	if response == nil {
-		return nil, nil
-	}
-	return response.Pcf_SMPolCtrl_SmPolicyDecision, nil
 }
 
 func parsePortRange(portRange string) []flowdesc.PortRange {
@@ -370,32 +346,56 @@ func (s *npcfService) SendSMPolicyAssociationTerminationContext(
 func (s *npcfService) SendSMPolicyAssociationUpdateByAccessNetworkInfo(
 	pcfProfile *models.Nrf_NFDisc_NFProfile, smPolicyID string,
 	report *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
-) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
-	pcfURI := util.SearchNFServiceUri(pcfProfile, models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL)
-	client := s.getSMPolicyControlClient(pcfURI)
-	if client == nil {
-		return nil, fmt.Errorf("SM Policy Control PCF API root unavailable")
-	}
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, []string, error) {
+	return sendSMPolicyUpdate(pcfProfile, smPolicyID, report)
+}
 
-	ctx, _, err := smf_context.GetSelf().
-		GetTokenCtxForNFInstance(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
-			models.Nrf_NFMgmt_NFType_PCF, pcfProfile.NfInstanceId)
+// TS 29.512 V17.18.0, 4.2.4.2 and 4.2.6.3.2.1: retain the original 200
+// response alongside decoding the decision, since UpdateSMPolicy discards
+// whether refCondData was explicitly null. Keep the OpenAPI transport and auth.
+func sendSMPolicyUpdate(profile *models.Nrf_NFDisc_NFProfile, id string,
+	update *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, []string, error) {
+	const service = models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL
+	uri := util.SearchNFServiceUri(profile, service)
+	if uri == "" {
+		return nil, nil, fmt.Errorf("SM Policy Control PCF API root unavailable")
+	}
+	ctx, _, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
+		service, models.Nrf_NFMgmt_NFType_PCF, profile.NfInstanceId)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	request := &SMPolCtrl.UpdateSMPolicyRequest{
-		SmPolicyId:  &smPolicyID,
-		RequestBody: report,
+	cfg := SMPolCtrl.NewConfiguration()
+	cfg.SetBasePath(uri)
+	cfg.SetMetrics(sbi_metrics.SbiMetricHook)
+	path := cfg.BasePath() + "/sm-policies/" + id + "/update"
+	headers := map[string]string{
+		"Content-Type": "application/json", "Accept": "application/json, application/problem+json",
 	}
-	// The policies the PCF updates are returned, an empty decision if it does not update them
-	// (TS 29.512 clause 4.2.4.2).
-	rsp, err := client.IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx, request)
+	req, err := openapi.PrepareRequest(ctx, cfg, path, http.MethodPost, update, headers, nil, nil, "", "", nil)
 	if err != nil {
-		return nil, fmt.Errorf("update sm policy [%s] with access network information failed: %s", smPolicyID, err)
+		return nil, nil, err
 	}
-	if rsp == nil {
-		return nil, nil
+	rsp, err := openapi.CallAPI(cfg, req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("update sm policy [%s]: %w", id, err)
 	}
-	return rsp.Pcf_SMPolCtrl_SmPolicyDecision, nil
+	body, err := io.ReadAll(rsp.Body)
+	closeErr := rsp.Body.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	if closeErr != nil {
+		return nil, nil, closeErr
+	}
+	if rsp.StatusCode != http.StatusOK {
+		apiErr := openapi.GenericOpenAPIError{RawBody: body, ErrorStatus: rsp.StatusCode}
+		return nil, nil, fmt.Errorf("update sm policy [%s]: %w", id, apiErr)
+	}
+	var decision models.Pcf_SMPolCtrl_SmPolicyDecision
+	if err = openapi.Deserialize(&decision, body, rsp.Header.Get("Content-Type")); err != nil {
+		return nil, nil, err
+	}
+	return &decision, smf_context.RemovedSessionConditions(body), nil
 }

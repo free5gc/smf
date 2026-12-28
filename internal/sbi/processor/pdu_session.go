@@ -336,7 +336,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		// (TS 29.512 4.2.4.15). The session is already being rejected.
 		var ruleErr *smf_context.PccRuleError
 		if errors.As(err, &ruleErr) {
-			if _, reportErr := p.Consumer().SendSMPolicyAssociationUpdateByRuleReports(
+			if _, _, reportErr := p.Consumer().SendSMPolicyAssociationUpdateByRuleReports(
 				&smContext.SelectedPCFProfile, smContext.SMPolicyID, ruleErr.RuleReports); reportErr != nil {
 				smContext.Log.Errorf("Report initial PCC rule failures: %v", reportErr)
 			}

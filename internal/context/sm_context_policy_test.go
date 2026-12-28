@@ -774,3 +774,36 @@ func TestDefaultPccRulePathEndsAtTheSessionAnchor(t *testing.T) {
 		require.Equal(t, []string{"UPF1", "UPF2"}, upfs, "start %d", start)
 	}
 }
+
+func TestSessionAMBRPerUPF(t *testing.T) {
+	initConfig()
+	topology, err := smf_context.NewUserPlaneInformation(&userPlaneConfig)
+	require.NoError(t, err)
+	sm := smf_context.NewSMContext("imsi-208930000001338", 10)
+	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
+	var rules []*smf_context.QER
+	for name, node := range topology.UPFs {
+		upf := node.UPF
+		upf.EstablishAssociation(t.Context())
+		t.Cleanup(upf.CancelAssociation)
+		qer, allocErr := upf.AddQER()
+		require.NoError(t, allocErr)
+		qer.State = smf_context.RULE_CREATE
+		rules = append(rules, qer)
+		sm.PFCPContext[name] = &smf_context.PFCPSessionContext{UPF: upf}
+		sm.AMBRQerMap[upf.GetUUID()] = qer.QERID
+	}
+	require.Len(t, rules, 2)
+	require.Equal(t, rules[0].QERID, rules[1].QERID)
+	require.NoError(t, sm.ApplySessionRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{
+			"active": {SessRuleId: "active", AuthSessAmbr: &models.Ambr{Uplink: "1 Mbps", Downlink: "4 Mbps"}},
+		},
+	}))
+	for _, qer := range rules {
+		require.Equal(t, smf_context.RULE_UPDATE, qer.State)
+		require.NotNil(t, qer.MBR)
+		require.Equal(t, uint64(1000), qer.MBR.ULMBR)
+		require.Equal(t, uint64(4000), qer.MBR.DLMBR)
+	}
+}

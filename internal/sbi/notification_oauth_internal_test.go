@@ -43,7 +43,8 @@ func enableNotificationTestOAuth(t *testing.T) *smf_context.SMFContext {
 
 // These are Notify operations under TS 29.500 6.7.3, including the
 // implicitly subscribed PCF/CHF notifications. See docs/oauth-notifications.md.
-func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
+func newNotificationSession(t *testing.T) (*smf_context.SMContext, http.Handler) {
+	t.Helper()
 	enableNotificationTestOAuth(t)
 	previousConfig, previousTEIDs := factory.SmfConfig, smf_context.TeidGenerator
 	factory.SmfConfig = &factory.Config{Configuration: &factory.Configuration{}}
@@ -59,6 +60,11 @@ func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
 	}
 	session.SetState(smf_context.Active)
 	router := newRouter(&Server{ServerSmf: &notificationTestApp{processor: &processor.Processor{}}})
+	return session, router
+}
+
+func TestIncomingNotificationsWithoutOAuthToken(t *testing.T) {
+	session, router := newNotificationSession(t)
 	policy := &models.Pcf_SMPolCtrl_SmPolicyNotification{
 		ResourceUri: "https://pcf.example/npcf-smpolicycontrol/v1/sm-policies/policy-1",
 		SmPolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{
@@ -230,5 +236,28 @@ func TestCallbackAuthorizationDefaultsToRequired(t *testing.T) {
 			want = http.StatusUnauthorized
 		}
 		require.Equal(t, want, response.Code, response.Body.String())
+	}
+}
+
+// TS 29.512 V17.18.0, 4.2.6.3.1 and 4.2.6.3.2.1: only explicit null removes a condition.
+func TestSessionRuleConditionNotification(t *testing.T) {
+	session, router := newNotificationSession(t)
+	session.SessionRules["r"] = smf_context.NewSessionRule(&models.Pcf_SMPolCtrl_SessionRule{
+		SessRuleId: "r", RefCondData: "old", AuthSessAmbr: &models.Ambr{Uplink: "1 Mbps", Downlink: "2 Mbps"},
+		AuthDefQos: &models.Pcf_SMPolCtrl_AuthorizedDefaultQos{Var5qi: 9},
+	})
+	for _, tc := range []struct{ attrs, want string }{
+		{`"authSessAmbr":{"uplink":"2 Mbps","downlink":"2 Mbps"}`, "old"},
+		{`"refCondData":"new"`, "new"},
+		{`"refCondData":null`, ""},
+	} {
+		body := `{"smPolicyDecision":{"sessRules":{"r":{"sessRuleId":"r",` + tc.attrs + `}}}}`
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+			factory.SmfCallbackUriPrefix+"/sm-policies/"+session.Ref+"/update", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+		require.Equal(t, tc.want, session.SessionRules["r"].RefCondData)
 	}
 }
