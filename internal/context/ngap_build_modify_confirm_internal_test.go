@@ -30,7 +30,9 @@ func TestBuildPDUSessionResourceModifyConfirmTransferNothingToConfirm(t *testing
 			var buf []byte
 			var err error
 			require.NotPanics(t, func() {
-				buf, err = BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), tunnel, 0x00000103)
+				buf, err = BuildPDUSessionResourceModifyConfirmTransfer(
+					newGSMTestContext(), tunnel, 0x00000103, map[uint8]bool{2: true},
+				)
 			})
 			require.Error(t, err, "built transfer %x", buf)
 			require.Nil(t, buf)
@@ -48,12 +50,23 @@ func TestBuildPDUSessionResourceModifyConfirmTransferWithoutDefaultPath(t *testi
 		QER:        []*QER{{QFI: &pfcptype.QFI{QFI: 2}}},
 	}
 
-	buf, err := BuildPDUSessionResourceModifyConfirmTransfer(newGSMTestContext(), tunnel, 0x00000103)
+	buf, err := BuildPDUSessionResourceModifyConfirmTransfer(
+		newGSMTestContext(), tunnel, 0x00000103, map[uint8]bool{2: true},
+	)
 	require.NoError(t, err)
 	var confirm ngapie.PDUSessionResourceModifyConfirmTransfer
 	require.NoError(t, ngapie.UnmarshalBinary(buf, &confirm))
 	ul, ok := confirm.ULNGUUPTNLInformation.Choice.(*ngapie.GTPTunnel)
 	require.True(t, ok)
 	require.Equal(t, aper.OctetString{0x00, 0x00, 0x01, 0x03}, ul.GTPTEID.Value)
-	require.Equal(t, net.ParseIP("192.168.179.1").To4(), net.IP(ul.TransportLayerAddress.Value.Bytes))
+	require.Equal(t, net.ParseIP("127.0.0.8").To4(), net.IP(ul.TransportLayerAddress.Value.Bytes))
+}
+
+func TestModifyConfirmRequiresN3InterfaceForDNN(t *testing.T) {
+	sm := newGSMTestContext()
+	sm.Dnn = "unconfigured"
+	node := newTestUPTunnel().ANNode()
+	info, err := upfEndOfTunnel(sm, node, UplinkChooseID, 0x103)
+	require.ErrorContains(t, err, "no N3 interface for DNN")
+	require.Nil(t, info)
 }
