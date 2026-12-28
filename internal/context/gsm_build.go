@@ -209,7 +209,7 @@ func BuildGSMPDUSessionModificationReject(smContext *SMContext) ([]byte, error) 
 	reject := &message.PDUSessModRej{
 		PDUSessId: uint8(smContext.PDUSessionID),
 		PTI:       smContext.Pti,
-		Cause5GSM: &nasie.Cause5GSM{Value: nasie.Cause5GSM_MsgTypeNonExistentOrNotImpl},
+		Cause5GSM: &nasie.Cause5GSM{Value: nasie.Cause5GSM_ReqRejected},
 	}
 	return reject.MarshalBinary()
 }

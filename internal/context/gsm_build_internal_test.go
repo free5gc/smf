@@ -406,7 +406,7 @@ func TestGoldenBuildGSMPDUSessionReleaseReject(t *testing.T) {
 func TestGoldenBuildGSMPDUSessionModificationReject(t *testing.T) {
 	smContext := newGSMTestContext()
 
-	golden := []byte{0x2e, 0x0a, 0x01, 0xca, 0x61}
+	golden := []byte{0x2e, 0x0a, 0x01, 0xca, 0x1f}
 
 	got, err := BuildGSMPDUSessionModificationReject(smContext)
 	require.NoError(t, err)
@@ -425,7 +425,7 @@ func TestGoldenBuildGSMPDUSessionModificationReject(t *testing.T) {
 	require.Equal(t, uint8(1), reject.ProcedureTransactionID())
 	require.Equal(t, uint8(10), reject.PDUSessionID())
 	require.NotNil(t, reject.Cause5GSM)
-	require.Equal(t, nasie.Cause5GSM_MsgTypeNonExistentOrNotImpl, reject.Cause5GSM.Value)
+	require.Equal(t, nasie.Cause5GSM_ReqRejected, reject.Cause5GSM.Value)
 }
 
 func TestNASPacketFiltersAcceptHostAddresses(t *testing.T) {
