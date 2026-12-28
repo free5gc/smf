@@ -577,43 +577,55 @@ func (c *SMContext) PostRemoveDataPath() {
 }
 
 func applyFlowInfoOrPFD(c *SMContext, pcc *PCCRule) error {
-	if len(pcc.FlowInfos) == 0 && pcc.AppId == "" {
-		return fmt.Errorf("no FlowInfo and AppID")
+	if pcc.Datapath == nil {
+		return fmt.Errorf("pcc[%s]: no data path", pcc.PccRuleId)
 	}
-
-	// Apply flow description if it presents
-	if len(pcc.FlowInfos) != 0 {
-		return pcc.Datapath.applyFlowInfos(c, pcc.FlowInfos)
-	}
-	logger.CfgLog.Tracef("applyFlowInfoOrPFD %+v", pcc.FlowDescription())
-
-	// Find PFD with AppID if no flow description presents
-	flowDescription, err := pfdFlowDescription(pcc.AppId)
+	infos, err := pcc.dataPathFlowInfos()
 	if err != nil {
 		return err
 	}
-	return pcc.UpdateDataPathFlowDescription(flowDescription)
+	return pcc.Datapath.applyFlowInfos(c, infos)
 }
 
-// pfdFlowDescription returns the flow description of the PFD of the application appID.
-func pfdFlowDescription(appID string) (string, error) {
-	// TODO: Get PFD from NEF (not from config)
-	var matchedPFD *factory.PfdDataForApp
-	for _, pfdDataForApp := range factory.UERoutingConfig.PfdDatas {
-		if pfdDataForApp.AppID == appID {
-			matchedPFD = pfdDataForApp
-			break
-		}
+// dataPathFlowInfos resolves local PFDs for UPFs without native PFD support.
+// Keep the PCF rule unchanged: the derived filters are only for the data path.
+func (pcc *PCCRule) dataPathFlowInfos() ([]models.Pcf_SMPolCtrl_FlowInformation, error) {
+	if len(pcc.FlowInfos) != 0 {
+		return pcc.FlowInfos, nil
+	}
+	if pcc.AppId == "" {
+		return nil, fmt.Errorf("PCC rule %s has no FlowInfo and AppID", pcc.PccRuleId)
+	}
+	if factory.UERoutingConfig == nil {
+		return nil, fmt.Errorf("no routing configuration for AppID [%s]", pcc.AppId)
 	}
 
-	// Workaround: UPF doesn't support PFD. Get FlowDescription from PFD.
-	// TODO: Send PFD to UPF
-	if matchedPFD == nil ||
-		len(matchedPFD.Pfds) == 0 ||
-		len(matchedPFD.Pfds[0].FlowDescriptions) == 0 {
-		return "", fmt.Errorf("no PFD matched for AppID [%s]", appID)
+	// TS 29.244 5.2.1A.4: PFDs and values of one property are alternatives,
+	// but all properties of a PFD must match. SDF filters cannot enforce a URL
+	// or domain, so never reduce a mixed PFD to its IP filters alone.
+	var infos []models.Pcf_SMPolCtrl_FlowInformation
+	for _, app := range factory.UERoutingConfig.PfdDatas {
+		if app == nil || app.AppID != pcc.AppId {
+			continue
+		}
+		for _, pfd := range app.Pfds {
+			if len(pfd.Urls) != 0 || len(pfd.DomainNames) != 0 {
+				logger.CfgLog.Warnf("Skipping PFD [%s] for AppID [%s]: SDF filters cannot match URLs or domains",
+					pfd.PfdID, pcc.AppId)
+				continue
+			}
+			for _, desc := range pfd.FlowDescriptions {
+				infos = append(infos, models.Pcf_SMPolCtrl_FlowInformation{
+					FlowDescription: desc,
+					FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_BIDIRECTIONAL,
+				})
+			}
+		}
 	}
-	return matchedPFD.Pfds[0].FlowDescriptions[0], nil
+	if len(infos) == 0 {
+		return nil, fmt.Errorf("no PFD matched for AppID [%s]", pcc.AppId)
+	}
+	return infos, nil
 }
 
 func checkUpPathChangeEvt(c *SMContext,
@@ -675,6 +687,20 @@ func (c *SMContext) pccRuleUpPath(param *UPFSelectionParams) UPPath {
 	return GetUserPlaneInformation().GetDefaultUserPlanePathByDNN(param)
 }
 
+func (r *PCCRule) pathQoSBinding(c *SMContext, qos *models.Pcf_SMPolCtrl_QosData) PathQoSBinding {
+	defaultQFI := c.SelectedSessionRule().DefQosQFI
+	qfi := r.QFI
+	if r.RefQosDataID() == "" {
+		qfi = defaultQFI
+	}
+	// TS 23.501 5.7.1.5 NOTE 1: without a signaled rule or reflective QoS,
+	// the UE sends this application's uplink traffic on the default flow.
+	return PathQoSBinding{
+		QFI: qfi, QosData: qos,
+		defaultUplink: r.IsAppIDOnly() && qfi != defaultQFI && qos != nil && !qos.ReflectiveQos,
+	}
+}
+
 func (c *SMContext) CreatePccRuleDataPath(pccRule *PCCRule,
 	tcData *TrafficControlData, qosData *models.Pcf_SMPolCtrl_QosData,
 	chgData *models.Pcf_SMPolCtrl_ChargingData, pduChgDatas []*models.Pcf_SMPolCtrl_ChargingData,
@@ -704,17 +730,13 @@ func (c *SMContext) CreatePccRuleDataPath(pccRule *PCCRule,
 		createdDataPath.IsDefaultPath = true
 	}
 
-	qfi := pccRule.QFI
-	if pccRule.RefQosDataID() == "" {
-		qfi = c.SelectedSessionRule().DefQosQFI
-	}
-	binding := PathQoSBinding{QFI: qfi, QosData: qosData}
+	binding := pccRule.pathQoSBinding(c, qosData)
 	if err := createdDataPath.ActivateTunnelAndPDR(c, uint32(pccRule.Precedence), binding); err != nil {
 		// The rules of the partly activated data path are not to be provided to the UPF.
 		c.releaseDataPath(createdDataPath)
 		return err
 	}
-	pccRule.SetQFI(qfi)
+	pccRule.SetQFI(binding.QFI)
 	c.Tunnel.AddDataPath(createdDataPath)
 	pccRule.Datapath = createdDataPath
 	pccRule.AddDataPathForwardingParameters(c, &targetRoute)
@@ -760,15 +782,11 @@ func (c *SMContext) CreateDcPccRuleDataPathOnDcTunnel(pccRule *PCCRule,
 		createdDataPath.IsDefaultPath = true
 	}
 
-	qfi := pccRule.QFI
-	if pccRule.RefQosDataID() == "" {
-		qfi = c.SelectedSessionRule().DefQosQFI
-	}
-	binding := PathQoSBinding{QFI: qfi, QosData: qosData}
+	binding := pccRule.pathQoSBinding(c, qosData)
 	if err := createdDataPath.ActivateDcTunnelAndPDR(c, uint32(pccRule.Precedence), binding); err != nil {
 		return err
 	}
-	pccRule.SetQFI(qfi)
+	pccRule.SetQFI(binding.QFI)
 	c.DCTunnel.AddDataPath(createdDataPath)
 	pccRule.Datapath = createdDataPath
 	pccRule.AddDataPathForwardingParametersOnDcTunnel(c, &targetRoute)

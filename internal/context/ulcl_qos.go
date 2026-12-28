@@ -16,11 +16,12 @@ const ulclAssignedAddress = "assigned"
 // PathQoSBinding couples a classifier with its existing QoS authorization.
 // An empty FlowInfos uses the caller's PDR template (normal PCC activation).
 type PathQoSBinding struct {
-	QFI        uint8
-	QosData    *models.Pcf_SMPolCtrl_QosData
-	FlowInfos  []models.Pcf_SMPolCtrl_FlowInformation
-	Precedence uint32
-	source     *PCCRule
+	QFI           uint8
+	QosData       *models.Pcf_SMPolCtrl_QosData
+	FlowInfos     []models.Pcf_SMPolCtrl_FlowInformation
+	Precedence    uint32
+	source        *PCCRule
+	defaultUplink bool
 }
 
 // ULCLQoSBindings intersects the static route with the current PCC policy.

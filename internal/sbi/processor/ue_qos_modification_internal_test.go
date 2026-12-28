@@ -479,7 +479,9 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 		pfcpCause     uint8
 		ranAccepts    bool
 		updateSession bool
+		appOnly       bool
 	}{
+		{name: "AppID-only dedicated flow", pfcpCause: ie.CauseRequestAccepted, ranAccepts: true, appOnly: true},
 		{name: "RAN accepts the new QFI", pfcpCause: ie.CauseRequestAccepted, ranAccepts: true},
 		{
 			name: "PCF updates the session after success", pfcpCause: ie.CauseRequestAccepted,
@@ -535,6 +537,17 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 			sm.CommunicationClientApiPrefix = amf.URL
 
 			decision := ueQosModTestDecision()
+			if tc.appOnly {
+				old := factory.UERoutingConfig
+				t.Cleanup(func() { factory.UERoutingConfig = old })
+				factory.UERoutingConfig = &factory.RoutingConfig{PfdDatas: []*factory.PfdDataForApp{{
+					AppID: "edge", Pfds: []factory.PfdContent{{
+						FlowDescriptions: []string{decision.PccRules[id].FlowInfos[0].FlowDescription},
+					}},
+				}}}
+				decision.PccRules[id].FlowInfos = nil
+				decision.PccRules[id].AppId = "edge"
+			}
 			qos := decision.QosDecs[ueQosModTestQosID]
 			qos.Var5qi = 2
 			qos.GbrUl, qos.GbrDl = "1000 Kbps", ueQosModTestRate2M
@@ -573,10 +586,15 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 				command, ok := gsm.(*message.PDUSessModCmd)
 				require.True(t, ok, "expected a NAS PDU Session Modification Command")
 				require.Zero(t, command.PTI)
-				require.Len(t, command.AuthoQosRules.Rules, 1)
-				qfi := command.AuthoQosRules.Rules[0].QFI
-				require.Equal(t, sm.PCCRules[id].QFI, qfi)
+				qfi := sm.PCCRules[id].QFI
+				if tc.appOnly {
+					require.Nil(t, command.AuthoQosRules)
+				} else {
+					require.Len(t, command.AuthoQosRules.Rules, 1)
+					require.Equal(t, qfi, command.AuthoQosRules.Rules[0].QFI)
+				}
 				require.Len(t, command.AuthoQosFlowDescs.Descs, 1)
+				require.Equal(t, qfi, command.AuthoQosFlowDescs.Descs[0].QFI)
 				require.Equal(t, uint8(2), command.AuthoQosFlowDescs.Descs[0].FiveQI)
 
 				transferRsp := ngapie.PDUSessionResourceModifyResponseTransfer{}
@@ -648,7 +666,11 @@ func TestPCFInitiatedAllocationReport(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("PCF did not receive a successful allocation report")
 			}
-			require.NotZero(t, sm.PCCRuleIDToQoSRuleID[id])
+			if tc.appOnly {
+				require.NotContains(t, sm.PCCRuleIDToQoSRuleID, id)
+			} else {
+				require.NotZero(t, sm.PCCRuleIDToQoSRuleID[id])
+			}
 			if tc.updateSession {
 				require.Eventually(t, func() bool {
 					sm.SMLock.Lock()
@@ -1136,4 +1158,48 @@ func TestReturnedPolicyWaitsForPendingAllocation(t *testing.T) {
 			t.Fatal("each confirmed allocation must have its own report")
 		}
 	}
+}
+
+func TestAppIDOnlyQoSRuleModification(t *testing.T) {
+	p, sm, pcf := newRuleReportTestSession(t)
+	old := factory.UERoutingConfig
+	t.Cleanup(func() { factory.UERoutingConfig = old })
+	factory.UERoutingConfig = &factory.RoutingConfig{PfdDatas: []*factory.PfdDataForApp{{
+		AppID: "edge", Pfds: []factory.PfdContent{{FlowDescriptions: []string{"permit out 6 from 192.0.2.1 443 to any"}}},
+	}}}
+
+	const app = `{"pccRules":{"app":{"pccRuleId":"app","appId":"edge","precedence":10,"refQosData":["QosId-2"]}}}`
+	const explicit = `{"pccRules":{"app":{"pccRuleId":"app","precedence":10,"refQosData":["QosId-2"],
+		"flowInfos":[{"flowDescription":"permit out 6 from 192.0.2.1/32 443 to assigned","flowDirection":"BIDIRECTIONAL"}]}}}`
+	modify := func(decision string) *nasie.QosRules {
+		t.Helper()
+		pcf.answer(decision)
+		req := ueQosModTestRequest()
+		req.PDUSessId = uint8(sm.PDUSessionID)
+		cmd, err := p.HandlePDUSessionModificationRequest(sm, req)
+		require.NoError(t, err)
+		wire, err := cmd.MarshalBinary()
+		require.NoError(t, err)
+		decoded, err := message.ParseGSM(wire)
+		require.NoError(t, err)
+		return decoded.(*message.PDUSessModCmd).AuthoQosRules
+	}
+
+	require.Nil(t, modify(app))
+	require.Contains(t, sm.PCCRules, "app")
+	require.NotContains(t, sm.PCCRuleIDToQoSRuleID, "app")
+	require.Nil(t, modify(app))
+	created := modify(explicit)
+	require.NotNil(t, created)
+	require.Len(t, created.Rules, 1)
+	require.Equal(t, nasie.OpCode_CreateNewQosRule, created.Rules[0].OpCode)
+	require.NotEmpty(t, created.Rules[0].PktFilterList)
+	deleted := modify(app)
+	require.NotNil(t, deleted)
+	require.Len(t, deleted.Rules, 1)
+	require.Equal(t, nasie.OpCode_DelExistingQosRule, deleted.Rules[0].OpCode)
+	require.Equal(t, created.Rules[0].RuleId, deleted.Rules[0].RuleId)
+	require.NotContains(t, sm.PCCRuleIDToQoSRuleID, "app")
+	require.Nil(t, modify(`{"pccRules":{"app":null}}`))
+	require.NotContains(t, sm.PCCRules, "app")
 }

@@ -42,13 +42,14 @@ func (c *SMContext) preparePccRule(
 		pcc.SetQFI(qfi)
 	}
 
-	switch {
-	case len(pcc.FlowInfos) != 0:
-		// validated with the other classifiers
-	case pcc.AppId == "":
-		return flowInfoFailureCode(pcc), fmt.Errorf("PCC rule %s has no FlowInfo and AppID", id)
-	default:
-		if _, err := pfdFlowDescription(pcc.AppId); err != nil {
+	// Explicit filters were checked before queuing. Validate the whole PFD
+	// set as well before retiring any installed data path.
+	if len(pcc.FlowInfos) == 0 {
+		infos, err := pcc.dataPathFlowInfos()
+		if err != nil {
+			return flowInfoFailureCode(pcc), err
+		}
+		if _, _, err = directionalSDFFilters(infos); err != nil {
 			return flowInfoFailureCode(pcc), err
 		}
 	}
