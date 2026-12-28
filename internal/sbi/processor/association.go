@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/wmnsk/go-pfcp/message"
@@ -145,6 +146,31 @@ func (p *Processor) ensureSetupPfcpAssociation(
 	}
 }
 
+// TS 29.244 §5.8.1 identifies the peer by its Node ID. In particular,
+// resolving a configured FQDN selects a destination, not a new Node ID.
+func validateAssociationNodeID(expected pfcptype.NodeID, response *message.AssociationSetupResponse) error {
+	if response == nil || response.NodeID == nil {
+		return fmt.Errorf("PFCP Association Setup Response is missing Node ID")
+	}
+	got, err := response.NodeID.NodeID()
+	if err != nil {
+		return fmt.Errorf("decode PFCP Association Setup Response Node ID: %w", err)
+	}
+	if response.NodeID.Payload[0] == expected.NodeIdType {
+		switch expected.NodeIdType {
+		case pfcptype.NodeIdTypeIpv4Address, pfcptype.NodeIdTypeIpv6Address:
+			if expected.IP.Equal(net.ParseIP(got)) {
+				return nil
+			}
+		case pfcptype.NodeIdTypeFqdn:
+			if strings.EqualFold(strings.TrimSuffix(got, "."), strings.TrimSuffix(expected.FQDN, ".")) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("unexpected PFCP Association Setup Response Node ID %q, expected %q", got, expected.String())
+}
+
 func (p *Processor) setupPfcpAssociation(
 	ctx context.Context,
 	upf *smf_context.UPF,
@@ -164,7 +190,10 @@ func (p *Processor) setupPfcpAssociation(
 	if err != nil {
 		return err
 	}
-	if response == nil || response.RecoveryTimeStamp == nil {
+	if err = validateAssociationNodeID(upf.NodeID, response); err != nil {
+		return err
+	}
+	if response.RecoveryTimeStamp == nil {
 		return fmt.Errorf("PFCP Association Setup Response from UPF%s is missing Recovery Time Stamp", upfStr)
 	}
 	recoveryTime, err := response.RecoveryTimeStamp.RecoveryTimeStamp()
