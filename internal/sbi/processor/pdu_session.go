@@ -855,6 +855,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		if err = smf_context.HandlePDUSessionResourceModifyUnsuccessfulTransfer(
 			relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
 			smContext.Log.Errorf("Handle PDUSessionResourceModifyUnsuccessfulTransfer failed: %+v", err)
+			// An N2 protocol error is not an allocation outcome (TS 29.502 table 6.1.7.3-1).
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, smf_errors.N2SmError.Cause)
+			c.JSON(http.StatusForbidden, models.Smf_PDUSess_SmContextUpdateError{
+				Error: &smf_errors.N2SmError,
+			})
+			return
 		}
 		p.reportQosFlowFailures(smContext)
 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND:

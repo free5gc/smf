@@ -125,6 +125,30 @@ func TestAddQosFlowModifiesEstablishedFlow(t *testing.T) {
 	require.Equal(t, int32(8), c.AdditionalQosFlows[2].QoSProfile.Var5qi)
 }
 
+func TestQosFlowModifyUnsuccessfulDecodeErrorPreservesFlows(t *testing.T) {
+	previous := &models.Pcf_SMPolCtrl_QosData{QosId: "qos-2", Var5qi: 9}
+	pending := &models.Pcf_SMPolCtrl_QosData{QosId: "qos-2", Var5qi: 8}
+	c := &SMContext{
+		AdditionalQosFlows: map[uint8]*QoSFlow{},
+		QosDatas:           map[string]*models.Pcf_SMPolCtrl_QosData{pending.QosId: pending},
+	}
+	c.AddQosFlow(2, previous)
+	c.AdditionalQosFlows[2].State = QoSFlowSet
+	c.AddQosFlow(2, pending)
+	c.AddQosFlow(3, &models.Pcf_SMPolCtrl_QosData{QosId: "qos-3", Var5qi: 7})
+
+	for _, transfer := range [][]byte{nil, {0x00}} {
+		require.Error(t, HandlePDUSessionResourceModifyUnsuccessfulTransfer(transfer, c))
+		flow := c.AdditionalQosFlows[2]
+		require.Equal(t, QoSFlowToBeModify, flow.State)
+		require.Same(t, previous, flow.previousQoSProfile)
+		require.Same(t, pending, flow.QoSProfile)
+		require.Same(t, pending, c.QosDatas[pending.QosId])
+		require.Equal(t, QoSFlowUnset, c.AdditionalQosFlows[3].State)
+		require.Empty(t, c.failedQosFlows)
+	}
+}
+
 func TestAllocationTracksOnlyPCCRulesInstalledByPolicyUpdate(t *testing.T) {
 	const (
 		retained = "rejected-update"
