@@ -240,13 +240,9 @@ func createdQFIs(t *testing.T, request *pfcpMessage.SessionModificationRequest) 
 	return qfis
 }
 
-// updateSMContextWithUEModification sends the UE's PDU SESSION MODIFICATION
-// REQUEST through Nsmf_PDUSession_UpdateSMContext, as the AMF forwards it.
-// It returns the HTTP status, the N1 SM message and the QFIs the N2 PDU
-// Session Resource Modify Request Transfer asks NG-RAN to add or modify.
-func updateSMContextWithUEModification(
+func sendUEQosModification(
 	t *testing.T, p *Processor, sm *smf_context.SMContext, rec *httptest.ResponseRecorder,
-) (int, message.GSMMessage, []int64) {
+) (models.UpdateSmContextResponse200, message.GSMMessage) {
 	t.Helper()
 	// The 5GSM payload of the OxiRusher scenario: PSI 5, PTI 2, a new QoS rule
 	// (QFI 2, one UDP/9999 packet filter) and QoS flow description (QFI 2, 5QI 9).
@@ -263,8 +259,23 @@ func updateSMContextWithUEModification(
 	var rsp models.UpdateSmContextResponse200
 	require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
 	require.NotNil(t, rsp.BinaryDataN1SmMessage)
+	require.NotNil(t, rsp.JsonData)
+	require.NotNil(t, rsp.JsonData.N1SmMsg)
+	assert.Equal(t, rsp.BinaryDataN1SmMessage.ContentID, rsp.JsonData.N1SmMsg.ContentId)
 	gsm, err := message.ParseGSM(rsp.BinaryDataN1SmMessage.Content)
 	require.NoError(t, err)
+	return rsp, gsm
+}
+
+// updateSMContextWithUEModification sends the UE's PDU SESSION MODIFICATION
+// REQUEST through Nsmf_PDUSession_UpdateSMContext, as the AMF forwards it.
+// It returns the HTTP status, the N1 SM message and the QFIs the N2 PDU
+// Session Resource Modify Request Transfer asks NG-RAN to add or modify.
+func updateSMContextWithUEModification(
+	t *testing.T, p *Processor, sm *smf_context.SMContext, rec *httptest.ResponseRecorder,
+) (int, message.GSMMessage, []int64) {
+	t.Helper()
+	rsp, gsm := sendUEQosModification(t, p, sm, rec)
 	require.Equal(t, models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_REQ, rsp.JsonData.N2SmInfoType)
 	require.NotNil(t, rsp.BinaryDataN2SmInformation)
 	var transfer ngapie.PDUSessionResourceModifyRequestTransfer
@@ -325,6 +336,46 @@ func TestUERequestedQosFlowInstalledBeforeModificationCommand(t *testing.T) {
 	require.Len(t, requests, 1, "no N4 Session Modification for the new QoS flow")
 	require.Contains(t, createdQFIs(t, requests[0]), uint8(2))
 	require.Zero(t, responseWrittenAtN4, "the N4 update must precede the N1/N2 response")
+}
+
+// TS 29.512 4.2.4.17 and TS 24.501 6.4.2.4.1: a PCF rejection of the UE's
+// traffic filters ends the procedure with an N1 Reject, without an N2 request.
+func TestUERequestedQosFlowPCFRejectionReturnsOnlyN1(t *testing.T) {
+	client := &ueQosModPFCPClient{cause: ie.CauseRequestAccepted}
+	p, sm := newUEQosModTestSession(t, client)
+	factory.SmfConfig.Configuration.T3591 = &factory.TimerValue{Enable: true, ExpireTime: time.Minute, MaxRetryTimes: 1}
+	t.Cleanup(sm.StopT3591)
+
+	var updates atomic.Int32
+	pcf := newQoSAllocationTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.True(t, strings.HasSuffix(r.URL.Path, "/sm-policies/"+sm.SMPolicyID+"/update"))
+		updates.Add(1)
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusForbidden)
+		_, err := io.WriteString(w, `{"status":403,"cause":"ERROR_TRAFFIC_MAPPING_INFO_REJECTED"}`)
+		assert.NoError(t, err)
+	})
+	addr := pcf.Listener.Addr().(*net.TCPAddr)
+	endpoint := &sm.SelectedPCFProfile.NfServices[0].IpEndPoints[0]
+	endpoint.Ipv4Address, endpoint.Port = addr.IP.String(), int32(addr.Port)
+
+	rec := httptest.NewRecorder()
+	rsp, gsm := sendUEQosModification(t, p, sm, rec)
+	require.Equal(t, int32(1), updates.Load())
+	require.Equal(t, http.StatusOK, rec.Code)
+	reject, ok := gsm.(*message.PDUSessModRej)
+	require.True(t, ok, "N1 SM message is %T", gsm)
+	assert.Equal(t, uint8(5), reject.PDUSessId)
+	assert.Equal(t, uint8(2), reject.PTI)
+	assert.Empty(t, rsp.JsonData.N2SmInfoType)
+	assert.Nil(t, rsp.JsonData.N2SmInfo)
+	assert.Nil(t, rsp.BinaryDataN2SmInformation)
+	require.NotNil(t, reject.Cause5GSM)
+	assert.Equal(t, nasie.Cause5GSM_ReqRejected, reject.Cause5GSM.Value)
+	assert.Nil(t, sm.T3591)
+	assert.Empty(t, client.sent())
+	assert.Equal(t, smf_context.Active, sm.State())
 }
 
 // A UPF refusal does not reject the UE's request, as on the PCF-initiated

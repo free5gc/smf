@@ -588,22 +588,34 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				p.queueSMContextRelease(smContext, true)
 			}
 		case *message.PDUSessModReq:
-			if rsp, errHandleReq := p.
-				HandlePDUSessionModificationRequest(smContext, m); errHandleReq != nil {
-				if buf, err = smf_context.BuildGSMPDUSessionModificationReject(smContext); err != nil {
-					smContext.Log.Errorf("build GSM PDUSessionModificationReject failed: %+v", err)
-				} else {
-					response.BinaryDataN1SmMessage = &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buf}
-				}
+			cmd, errHandleReq := p.HandlePDUSessionModificationRequest(smContext, m)
+			if errHandleReq != nil {
+				smContext.Log.Warnf("Reject PDU Session Modification Request: %v", errHandleReq)
+				buf, err = smf_context.BuildGSMPDUSessionModificationReject(smContext)
 			} else {
-				if buf, err = rsp.MarshalBinary(); err != nil {
-					smContext.Log.Errorf("build GSM PDUSessionModificationCommand failed: %+v", err)
-				} else {
-					response.BinaryDataN1SmMessage = &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buf}
-					p.sendGSMPDUSessionModificationCommand(smContext, buf)
+				buf, err = cmd.MarshalBinary()
+			}
+			if err != nil {
+				smContext.Log.Errorf("Encode PDU Session Modification response failed: %v", err)
+				problem := &models.Smf_PDUSess_ExtProblemDetails{
+					Status: http.StatusInternalServerError,
+					Cause:  "SYSTEM_FAILURE",
 				}
+				c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+				c.JSON(http.StatusInternalServerError, models.Smf_PDUSess_SmContextUpdateError{Error: problem})
+				return
+			}
+			response.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+			response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: response.BinaryDataN1SmMessage.ContentID}
+
+			// TS 24.501 6.4.2.3 and 6.4.2.4.1: only an accepted request
+			// starts the network-requested modification procedure.
+			if errHandleReq != nil {
+				c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+				return
 			}
 
+			p.sendGSMPDUSessionModificationCommand(smContext, buf)
 			if buf, err = smf_context.BuildPDUSessionResourceModifyRequestTransfer(smContext); err != nil {
 				smContext.Log.Errorf("build N2 BuildPDUSessionResourceModifyRequestTransfer failed: %v", err)
 			} else {
@@ -612,7 +624,6 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				response.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_REQ
 			}
 
-			response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "PDUSessionModificationReject"}
 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 			return
 		case *message.PDUSessModComplete:
