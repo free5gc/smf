@@ -80,6 +80,14 @@ func (f *ueQosModPFCPClient) sent() []*pfcpMessage.SessionModificationRequest {
 // and flow-level offline charging.
 func newUEQosModTestSession(t *testing.T, pfcpClient ActivePFCPClient) (*Processor, *smf_context.SMContext) {
 	t.Helper()
+	return newUEQosModSessionWithDecision(t, pfcpClient, ueQosModTestDecision(), nil)
+}
+
+func newUEQosModSessionWithDecision(
+	t *testing.T, pfcpClient ActivePFCPClient, decision models.Pcf_SMPolCtrl_SmPolicyDecision,
+	reports chan<- []models.Pcf_SMPolCtrl_RuleReport,
+) (*Processor, *smf_context.SMContext) {
+	t.Helper()
 	config := &factory.Config{
 		Info: &factory.Info{Description: "UE-requested QoS flow N4 regression"},
 		Configuration: &factory.Configuration{
@@ -116,12 +124,23 @@ func newUEQosModTestSession(t *testing.T, pfcpClient ActivePFCPClient) (*Process
 		t.Cleanup(node.UPF.CancelAssociation)
 	}
 
-	decision := ueQosModTestDecision()
 	// PCF stub reachable with HTTP/2 over cleartext (prior knowledge), as the
 	// openapi clients use for http URIs.
 	pcf := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/sm-policies/smpolicy-259/update") {
 			http.NotFound(w, r)
+			return
+		}
+		var update models.Pcf_SMPolCtrl_SmPolicyUpdateContextData
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&update)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(update.RuleReports) > 0 {
+			if reports != nil {
+				reports <- update.RuleReports
+			}
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

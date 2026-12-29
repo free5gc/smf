@@ -141,7 +141,15 @@ func (p *Processor) reportApplyPccRulesFailure(smContext *smf_context.SMContext,
 // reportQosFlowFailures reports the PCC rules bound to the QoS flows the AN failed to set up
 // or modify.
 func (p *Processor) reportQosFlowFailures(smContext *smf_context.SMContext) {
-	p.reportPccRuleFailures(smContext, smContext.TakeQosFlowFailureReports())
+	reports := smContext.TakeQosFlowFailureReports()
+	if pending := smContext.PendingUEModification; pending != nil {
+		for _, report := range reports {
+			for _, id := range report.PccRuleIds {
+				pending.Reported[id] = true
+			}
+		}
+	}
+	p.reportPccRuleFailures(smContext, reports)
 }
 
 // pccRuleErrorReport returns the ErrorReport rejecting an SM policy update request whose PCC

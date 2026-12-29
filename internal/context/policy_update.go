@@ -179,25 +179,29 @@ func (c *SMContext) SavePolicy() func() {
 			undo()
 		}
 		c.UrrTableMutex.Unlock()
-		// ApplyPccRules can release an old QFI before a later operation fails.
-		// Rebuild this session's small allocator so restored bindings remain reserved.
-		used := make(map[uint8]bool)
-		for _, qfi := range c.qosDataToQFI {
-			used[qfi] = true
+		c.restoreQFIReservations()
+	}
+}
+
+// ApplyPccRules can release an old QFI before a later operation fails.
+// Rebuild this session's small allocator so restored bindings remain reserved.
+func (c *SMContext) restoreQFIReservations() {
+	used := make(map[uint8]bool)
+	for _, qfi := range c.qosDataToQFI {
+		used[qfi] = true
+	}
+	if rule := c.SelectedSessionRule(); rule != nil {
+		used[rule.DefQosQFI] = true
+	}
+	c.QFIGenerator = idgenerator.NewGenerator(2, 63)
+	for range 62 {
+		id, err := c.QFIGenerator.Allocate()
+		if err != nil {
+			c.Log.Errorf("restore policy QFI reservations: %v", err)
+			break
 		}
-		if rule := c.SelectedSessionRule(); rule != nil {
-			used[rule.DefQosQFI] = true
-		}
-		c.QFIGenerator = idgenerator.NewGenerator(2, 63)
-		for range 62 {
-			id, err := c.QFIGenerator.Allocate()
-			if err != nil {
-				c.Log.Errorf("restore policy QFI reservations: %v", err)
-				break
-			}
-			if !used[uint8(id)] {
-				c.QFIGenerator.FreeID(id)
-			}
+		if !used[uint8(id)] {
+			c.QFIGenerator.FreeID(id)
 		}
 	}
 }

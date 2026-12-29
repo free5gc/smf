@@ -2,6 +2,7 @@ package processor
 
 import (
 	"fmt"
+	"maps"
 
 	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/nas/message"
@@ -130,15 +131,6 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 		reqQoSFlowDescs = *req.ReqQosFlowDescs
 	}
 
-	prevPccRules := make(map[string]*smf_context.PCCRule, len(smCtx.PCCRules))
-	for id, rule := range smCtx.PCCRules {
-		prevPccRules[id] = rule
-	}
-	prevQoSRuleIDs := make(map[string]uint8, len(smCtx.PCCRuleIDToQoSRuleID))
-	for id, ruleID := range smCtx.PCCRuleIDToQoSRuleID {
-		prevQoSRuleIDs[id] = ruleID
-	}
-
 	smPolicyDecision, err_ := p.Consumer().SendSMPolicyAssociationUpdateByUERequestModification(
 		smCtx, reqQoSRules, reqQoSFlowDescs)
 	if err_ != nil {
@@ -153,16 +145,28 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 	smCtx.RecordSmPolicyDecision(smPolicyDecision)
 	p.reportAccessNetworkInfo(smCtx, smPolicyDecision)
 
-	// Update SessionRule from decision
-	if errApplySessionRules := smCtx.ApplySessionRules(smPolicyDecision); errApplySessionRules != nil {
-		return nil, fmt.Errorf("PDUSessionSMContextCreate err: %v", errApplySessionRules)
+	// The local snapshot is usable only until the first PFCP request.
+	restoreLocal := smCtx.SavePolicy()
+	prevPccRules := maps.Clone(smCtx.PCCRules)
+	pending, applyErr := smCtx.ApplyUEPolicy(smPolicyDecision, prevPccRules)
+	if pending == nil {
+		restoreLocal()
+		return nil, fmt.Errorf("apply session rules: %w", applyErr)
+	}
+	if applyErr != nil {
+		smCtx.Log.Errorf("apply sm policy decision error: %+v", applyErr)
+		p.reportApplyPccRulesFailure(smCtx, applyErr)
 	}
 
-	if errApplyPccRules := smCtx.ApplyPccRules(smPolicyDecision); errApplyPccRules != nil {
-		smCtx.Log.Errorf("apply sm policy decision error: %+v", errApplyPccRules)
-		p.reportApplyPccRulesFailure(smCtx, errApplyPccRules)
-	}
-
+	// A failed command build cannot leave an outstanding NAS transaction.
+	built := false
+	defer func() {
+		if !built {
+			pending.FinishUERules(smCtx, false)
+			restoreLocal()
+			smCtx.RetainPolicyRemovals(smPolicyDecision)
+		}
+	}()
 	authQoSRules := []nasie.QosRule{}
 	authQoSFlowDesc := reqQoSFlowDescs
 
@@ -177,7 +181,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 		}
 
 		opCode, opCodeFromReq := nasie.QosRuleOpCode(0), false
-		if qosRuleID, ok := prevQoSRuleIDs[id]; ok {
+		if qosRuleID, ok := smCtx.PCCRuleIDToQoSRuleID[id]; ok {
 			for _, reqRule := range reqQoSRules.Rules {
 				if reqRule.RuleId == qosRuleID {
 					opCode = reqRule.OpCode
@@ -191,7 +195,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 			opCodeFromReq = true
 		}
 		if !opCodeFromReq {
-			if _, existed := prevPccRules[id]; existed {
+			if _, existed := prevPccRules[id]; existed || smCtx.PendingQoSRuleRemovals[id] != 0 {
 				opCode = nasie.OpCode_ModifyReplaceAllPktFilters
 			} else {
 				opCode = nasie.OpCode_CreateNewQosRule
@@ -207,7 +211,7 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 			}
 		}
 
-		ruleID, hasRuleID := prevQoSRuleIDs[id]
+		ruleID, hasRuleID := smCtx.PCCRuleIDToQoSRuleID[id]
 		if !hasRuleID {
 			if opCode != nasie.OpCode_CreateNewQosRule {
 				return nil, fmt.Errorf("missing QoS rule id for PCCRule[%s]", id)
@@ -232,10 +236,23 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 			return nil, err
 		}
 		rule.RuleId = ruleID
+		if opCode == nasie.OpCode_DelExistingQosRule {
+			pending.Removed[id] = ruleID
+		}
+		for _, filter := range rule.PktFilterList {
+			pending.FilterIDs = append(pending.FilterIDs, filter.Id)
+		}
 
 		authQoSRules = append(authQoSRules, *rule)
 	}
 
+	// TS 29.512 4.2.4.15: retry removals the UE has not yet acknowledged.
+	for id, ruleID := range smCtx.PendingQoSRuleRemovals {
+		if smCtx.PCCRules[id] == nil && pending.Removed[id] == 0 {
+			authQoSRules = append(authQoSRules, nasie.QosRule{RuleId: ruleID, OpCode: nasie.OpCode_DelExistingQosRule})
+			pending.Removed[id] = ruleID
+		}
+	}
 	if len(authQoSRules) > 0 {
 		rsp.AuthoQosRules = &nasie.QosRules{Rules: authQoSRules}
 	}
@@ -249,13 +266,13 @@ func (p *Processor) HandlePDUSessionModificationRequest(
 	// is sent, in the same sequence as HandleSMPolicyUpdateNotify uses for a
 	// PCF-initiated change. ActivateUPFSession sends every pending PDR
 	// (additional packet filter PDRs included), FAR, QER and URR to the UPF
-	// that owns it. As on that path, a UPF refusal does not turn into a Reject:
-	// the PCF decision is already applied to the SM context and cannot be
-	// rolled back here, so a Reject would leave the UE and the SMF out of step.
+	// that owns it. Keep the inverse decision until the UE answers the command.
+	built = true
 	smCtx.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 	p.ActivateUPFSession(smCtx, nil)
 	smCtx.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
 	smCtx.PostRemoveDataPath()
+	smCtx.PendingUEModification = pending
 
 	return rsp, nil
 }

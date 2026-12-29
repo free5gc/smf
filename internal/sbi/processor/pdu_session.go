@@ -588,6 +588,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				p.queueSMContextRelease(smContext, true)
 			}
 		case *message.PDUSessModReq:
+			// TS 24.501 6.3.2.5 d): keep the outstanding command on collision.
+			if smContext.PendingUEModification != nil || smContext.PendingPolicyAllocation != nil {
+				c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+				return
+			}
 			if rsp, errHandleReq := p.
 				HandlePDUSessionModificationRequest(smContext, m); errHandleReq != nil {
 				if buf, err = smf_context.BuildGSMPDUSessionModificationReject(smContext); err != nil {
@@ -598,9 +603,12 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			} else {
 				if buf, err = rsp.MarshalBinary(); err != nil {
 					smContext.Log.Errorf("build GSM PDUSessionModificationCommand failed: %+v", err)
+					p.finishUEModification(smContext, false)
 				} else {
 					response.BinaryDataN1SmMessage = &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buf}
-					p.sendGSMPDUSessionModificationCommand(smContext, buf)
+					p.startModificationTimer(smContext, buf, func() {
+						p.finishUEModification(smContext, false)
+					})
 				}
 			}
 
@@ -615,18 +623,29 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "PDUSessionModificationReject"}
 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 			return
-		case *message.PDUSessModComplete:
-			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
-				smContext.StopT3591()
-				if m.PTI == 0 {
-					p.completePolicyAllocationFromN1(smContext)
-				}
+		case *message.PDUSessModComplete, *message.PDUSessModCmdRej:
+			// TS 24.501 7.3.2 d) and 7.3.1 a): only an answer to the
+			// outstanding command may stop T3591 or change its policy.
+			pti := m.ProcedureTransactionID()
+			if int32(m.PDUSessionID()) != smContext.PDUSessionID {
+				c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+				return
 			}
-		case *message.PDUSessModCmdRej:
-			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
+			_, complete := m.(*message.PDUSessModComplete)
+			switch {
+			case smContext.PendingUEModification != nil && smContext.PendingUEModification.PTI == pti:
+				p.finishUEModification(smContext, complete)
+			case smContext.PendingPolicyAllocation != nil && !smContext.PendingPolicyAllocation.UEComplete && pti == 0:
 				smContext.StopT3591()
-				if m.PTI == 0 {
+				if complete {
+					p.completePolicyAllocationFromN1(smContext)
+				} else {
 					p.failPolicyAllocation(smContext, true)
+				}
+			default:
+				if buf, err = smf_context.BuildGSM5GSMStatus(smContext, pti, nasie.Cause5GSM_PTIMismatch); err == nil {
+					response.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+					response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "GSM_NAS"}
 				}
 			}
 		}
@@ -1359,6 +1378,7 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 	defer smContext.SMLock.Unlock()
 
 	smContext.StopT3591()
+	smContext.PendingUEModification = nil
 	smContext.StopT3592()
 
 	if smContext.UeCmRegistered {
@@ -1526,6 +1546,10 @@ func (p *Processor) releaseSession(
 }
 
 func (p *Processor) releasePfcpSessions(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
+	if smContext.PendingUEModification != nil {
+		smContext.StopT3591()
+		smContext.PendingUEModification = nil
+	}
 	smContext.PFCPReleaseDone = false
 	smContext.SetState(smf_context.PFCPModification)
 
@@ -1703,54 +1727,6 @@ func (p *Processor) handleT3592Expiry(smContext *smf_context.SMContext) {
 	p.SendReleaseNotification(smContext)
 	if smf_context.GetSMContextByRef(smContext.Ref) == smContext {
 		p.queueSMContextRelease(smContext, false)
-	}
-}
-
-func (p *Processor) sendGSMPDUSessionModificationCommand(smContext *smf_context.SMContext, nasPdu []byte) {
-	n1n2Request := models.N1N2MessageTransferRequestBody{}
-	n1n2Request.JsonData = &models.Amf_Comm_N1N2MessageTransferReqData{
-		PduSessionId: smContext.PDUSessionID,
-		N1MessageContainer: &models.Amf_Comm_N1MessageContainer{
-			N1MessageClass:   "SM",
-			N1MessageContent: &models.RefToBinaryData{ContentId: "GSM_NAS"},
-		},
-	}
-	n1n2Request.BinaryDataN1Message = related("GSM_NAS", nasPdu)
-
-	if smContext.T3591 != nil {
-		smContext.T3591.Stop()
-		smContext.T3591 = nil
-	}
-
-	// Start T3591
-	t3591 := factory.SmfConfig.Configuration.T3591
-	if t3591.Enable {
-		ctx, _, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
-			models.Nrf_NFMgmt_ServiceName_NAMF_COMM, models.Nrf_NFMgmt_NFType_AMF, smContext.AMFProfile.NfInstanceId)
-		if err != nil {
-			smContext.Log.Warnf("Get namf-comm token failed: %+v", err)
-			return
-		}
-
-		smContext.T3591 = smf_context.NewTimer(t3591.ExpireTime, t3591.MaxRetryTimes, func(expireTimes int32) {
-			smContext.SMLock.Lock()
-			defer smContext.SMLock.Unlock()
-			rspData, errMsgTransfer := p.Consumer().
-				N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
-			if errMsgTransfer != nil {
-				logger.ConsumerLog.Warnf("N1N2MessageTransfer for GSMPDUSessionModificationCommand failed: %+v", errMsgTransfer)
-				return
-			}
-
-			if rspData.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
-				smContext.Log.Warnf("%v", rspData.Cause)
-			}
-		}, func() {
-			smContext.Log.Warn("T3591 Expires3 times, abort notification procedure")
-			smContext.SMLock.Lock()
-			defer smContext.SMLock.Unlock()
-			smContext.T3591 = nil
-		})
 	}
 }
 
