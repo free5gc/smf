@@ -136,6 +136,8 @@ type SMContext struct {
 	SmPolicySuppFeat string
 	// AN_INFO policy control request trigger provisioned by the PCF
 	AnInfoTriggerSet bool
+	// SAT_CATEGORY_CHG policy control request trigger provisioned by the PCF
+	SatCategoryChgTriggerSet bool
 	// Access network information reports waiting for the AMF to notify the missing information
 	pendingAccessNetworkInfo []*PendingAccessNetworkInfo
 	// Time the UE location (UeLocation) was received, see UpdateAccessNetworkInfo

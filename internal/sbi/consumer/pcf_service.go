@@ -93,6 +93,7 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
 	smPolicyData.SuppFeat = smf_context.SmPolicySuppFeat
 	smPolicyData.UserLocationInfo = smContext.PolicyUserLocation()
 	smPolicyData.UeTimeZone = smContext.PolicyUeTimeZone()
+	smPolicyData.SatBackhaulCategory = smContext.SatelliteBackhaulCat
 
 	ctx, _, err := smf_context.GetSelf().
 		GetTokenCtxForNFInstance(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
@@ -371,6 +372,22 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByAccessNetworkInfo(
 	pcfProfile *models.Nrf_NFDisc_NFProfile, smPolicyID string,
 	report *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
 ) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
+	return s.sendSMPolicyUpdateReport(pcfProfile, smPolicyID, report, "access network information")
+}
+
+// SendSMPolicyAssociationUpdateBySatBackhaulCategory reports a change of the satellite backhaul category
+// (TS 29.512 clause 5.6.3.6), as SendSMPolicyAssociationUpdateByAccessNetworkInfo does.
+func (s *npcfService) SendSMPolicyAssociationUpdateBySatBackhaulCategory(
+	pcfProfile *models.Nrf_NFDisc_NFProfile, smPolicyID string,
+	report *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData,
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
+	return s.sendSMPolicyUpdateReport(pcfProfile, smPolicyID, report, "satellite backhaul category")
+}
+
+func (s *npcfService) sendSMPolicyUpdateReport(
+	pcfProfile *models.Nrf_NFDisc_NFProfile, smPolicyID string,
+	report *models.Pcf_SMPolCtrl_SmPolicyUpdateContextData, reported string,
+) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
 	pcfURI := util.SearchNFServiceUri(pcfProfile, models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL)
 	client := s.getSMPolicyControlClient(pcfURI)
 	if client == nil {
@@ -392,7 +409,7 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByAccessNetworkInfo(
 	// (TS 29.512 clause 4.2.4.2).
 	rsp, err := client.IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx, request)
 	if err != nil {
-		return nil, fmt.Errorf("update sm policy [%s] with access network information failed: %s", smPolicyID, err)
+		return nil, fmt.Errorf("update sm policy [%s] with %s failed: %s", smPolicyID, reported, err)
 	}
 	if rsp == nil {
 		return nil, nil

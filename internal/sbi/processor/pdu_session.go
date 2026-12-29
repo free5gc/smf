@@ -474,6 +474,9 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	}
 	if smContextUpdateData != nil {
 		smContext.UpdateAccessNetworkInfo(smContextUpdateData.UeLocation, smContextUpdateData.UeTimeZone)
+		if smContext.UpdateSatelliteBackhaulCat(smContextUpdateData.SatelliteBackhaulCat) {
+			p.reportSatBackhaulCategory(smContext)
+		}
 	}
 
 	if body.BinaryDataN1SmMessage != nil {
