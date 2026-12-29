@@ -93,6 +93,7 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
 	smPolicyData.SuppFeat = smf_context.SmPolicySuppFeat
 	smPolicyData.UserLocationInfo = smContext.PolicyUserLocation()
 	smPolicyData.UeTimeZone = smContext.PolicyUeTimeZone()
+	smPolicyData.SatBackhaulCategory = smContext.SatelliteBackhaulCat
 
 	ctx, _, err := smf_context.GetSelf().
 		GetTokenCtxForNFInstance(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
