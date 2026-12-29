@@ -335,6 +335,38 @@ func (p *Processor) sendAccessNetworkInfoReport(
 	p.enforceSmPolicyUpdateResponse(smContextRef, updated)
 }
 
+// reportSatBackhaulCategory reports the satellite backhaul category to the PCF, if it provisioned the
+// SAT_CATEGORY_CHG trigger (TS 23.501 clause 5.43.4), then enforces the policies the PCF updated in its
+// response. It is sent asynchronously, without the SM context lock held by the caller.
+func (p *Processor) reportSatBackhaulCategory(smContext *smf_context.SMContext) {
+	if smContext.SatBackhaulReport() == nil {
+		return
+	}
+	go p.sendSatBackhaulCategoryReport(smContext.Ref)
+}
+
+// sendSatBackhaulCategoryReport sends the current satellite backhaul category, so that reports sent for
+// changes in quick succession all end with the latest one.
+func (p *Processor) sendSatBackhaulCategoryReport(smContextRef string) {
+	smContext := smf_context.GetSMContextByRef(smContextRef)
+	if smContext == nil {
+		return
+	}
+	smContext.SMLock.Lock()
+	report := smContext.SatBackhaulReport()
+	pcfProfile, smPolicyID := smContext.SelectedPCFProfile, smContext.SMPolicyID
+	smContext.SMLock.Unlock()
+	if report == nil || smPolicyID == "" {
+		return
+	}
+	updated, err := p.Consumer().SendSMPolicyAssociationUpdateBySatBackhaulCategory(&pcfProfile, smPolicyID, report)
+	if err != nil {
+		logger.PduSessLog.Errorf("Report satellite backhaul category failed: %v", err)
+		return
+	}
+	p.enforceSmPolicyUpdateResponse(smContextRef, updated)
+}
+
 func SendUpPathChgEventExposureNotification(
 	uri string, notification *models.Smf_EvtExpos_NsmfEventExposureNotification,
 ) {
