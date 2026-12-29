@@ -149,7 +149,7 @@ func (p *Processor) releaseUncertainN4Sessions(ctx context.Context, sm *smf_cont
 			failures = append(failures, fmt.Errorf("UPF %s is unavailable", session.NodeID.String()))
 			continue
 		}
-		response, err := p.requestSessionDeletion(ctx, upf, session.LocalSEID, session.RemoteSEID)
+		response, err := p.requestSessionDeletion(ctx, sm, upf, session, session.RemoteSEID)
 		// TS 29.244 V17.10.0, 6.3.4.3 and Table 7.5.7.1-1: an accepted
 		// deletion can carry final reports. Cause 65 confirms the identified
 		// session is already absent, which also satisfies this recovery.

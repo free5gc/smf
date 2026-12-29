@@ -168,7 +168,7 @@ func (p *Processor) deleteAssociationPFCPSession(
 	if err := upf.IsAssociated(); err != nil {
 		return err
 	}
-	response, err := p.requestSessionDeletion(ctx, upf, sessionContext.LocalSEID, sessionContext.RemoteSEID)
+	response, err := p.requestSessionDeletion(ctx, smContext, upf, sessionContext, sessionContext.RemoteSEID)
 	if err != nil {
 		return err
 	}

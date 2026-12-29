@@ -11,6 +11,7 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 )
 
 const (
@@ -27,7 +28,8 @@ func (cause pfcpSessionDeletionRejection) Error() string {
 }
 
 func (p *Processor) requestSessionDeletion(
-	ctx context.Context, upf *smf_context.UPF, localSEID, remoteSEID uint64,
+	ctx context.Context, sm *smf_context.SMContext, upf *smf_context.UPF,
+	session *smf_context.PFCPSessionContext, remoteSEID uint64,
 ) (*message.SessionDeletionResponse, error) {
 	client, ok := p.getActivePFCPClient().(SessionDeletionPFCPClient)
 	if !ok {
@@ -42,7 +44,24 @@ func (p *Processor) requestSessionDeletion(
 	defer cancel()
 	stop := context.AfterFunc(associationContext, cancel)
 	defer stop()
-	return sendSessionDeletion(ctx, client, peer, localSEID, remoteSEID, pfcpDeletionRetryDelay)
+	// Register before sending: the UPF's first report can reach a PFCP
+	// worker before the deletion response reaches this goroutine.
+	localSEID := session.LocalSEID
+	reports := &deletionReports{
+		sm: sm, upf: upf, remoteSEID: remoteSEID, done: make(chan struct{}),
+		ipv4: session.RemoteIPv4, ipv6: session.RemoteIPv6,
+	}
+	if _, loaded := p.deletionReports.LoadOrStore(localSEID, reports); loaded {
+		return nil, fmt.Errorf("PFCP deletion already in progress for SEID %d", localSEID)
+	}
+	defer p.deletionReports.Delete(localSEID)
+	defer reports.finish()
+
+	response, err := sendSessionDeletion(ctx, client, peer, localSEID, remoteSEID, pfcpDeletionRetryDelay)
+	if err == nil {
+		reports.wait(ctx, response)
+	}
+	return response, err
 }
 
 func sendSessionDeletion(
@@ -70,7 +89,8 @@ func sendSessionDeletion(
 			}
 			// TS 29.244 V17.10.0, 6.3.4.3: Cause 65 confirms this session
 			// is absent and completes idempotent deletion after a lost response.
-			if cause == ie.CauseRequestAccepted || cause == ie.CauseSessionContextNotFound {
+			if cause == ie.CauseRequestAccepted || cause == pfcptype.CauseMoreUsageReports ||
+				cause == ie.CauseSessionContextNotFound {
 				return response, nil
 			}
 			err = pfcpSessionDeletionRejection(cause)

@@ -21,6 +21,9 @@ type ProcessorSmf interface {
 type Processor struct {
 	ProcessorSmf
 
+	// Report handlers run while release owns SMLock.
+	deletionReports sync.Map // map[local SEID]*deletionReports
+
 	// Pending work is in memory in this stage; each entry is guarded by SMLock.
 	chargingWork     sync.Map // map[SMContext.Ref]*chargingWork
 	chargingReleases sync.Map // map[SMContext.Ref]*chargingReleaseContinuation

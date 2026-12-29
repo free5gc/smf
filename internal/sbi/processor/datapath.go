@@ -353,7 +353,7 @@ func (p *Processor) establishPfcpSession(
 	if cause != ie.CauseRequestAccepted {
 		if cause < 64 {
 			// TS 29.244 V17.10.0, 6.3.2.2 and 5.2.9: partial acceptance
-			// needs PSUCC. We advertise CPFunctionFeatures(0), not PSUCC,
+			// needs PSUCC. We do not advertise PSUCC,
 			// so an unexpected acceptance cannot be treated as rejection.
 			sessionContext.RuleStateError = fmt.Errorf("PFCP Session Establishment outcome requires recovery (Cause %d)", cause)
 		}
@@ -375,6 +375,8 @@ func (p *Processor) establishPfcpSession(
 	// session. If a Created PDR is malformed, later cleanup still knows which
 	// remote session must be deleted.
 	sessionContext.RemoteSEID = upfFSEID.SEID
+	sessionContext.RemoteIPv4 = append(net.IP(nil), upfFSEID.IPv4Address...)
+	sessionContext.RemoteIPv6 = append(net.IP(nil), upfFSEID.IPv6Address...)
 	if err = applyCreatedPDRs(response.CreatedPDR, request.CreatePDR, sessionContext, state.pdrList); err != nil {
 		fail(uncertainPFCPResult(sessionContext, err))
 		return
@@ -558,7 +560,7 @@ func (p *Processor) rollbackEstablishedPfcpSessions(
 			resultCh <- rollbackResult{
 				target: target,
 				err: p.deleteEstablishedPfcpSession(
-					target.upf, target.sessionContext.LocalSEID, target.remoteSEID,
+					smContext, target.upf, target.sessionContext, target.remoteSEID,
 				),
 			}
 		}()
@@ -579,15 +581,16 @@ func (p *Processor) rollbackEstablishedPfcpSessions(
 }
 
 func (p *Processor) deleteEstablishedPfcpSession(
+	smContext *smf_context.SMContext,
 	upf *smf_context.UPF,
-	localSEID uint64,
+	session *smf_context.PFCPSessionContext,
 	remoteSEID uint64,
 ) error {
 	associationContext, err := upf.AssociationContext()
 	if err != nil {
 		return err
 	}
-	_, err = p.requestSessionDeletion(associationContext, upf, localSEID, remoteSEID)
+	_, err = p.requestSessionDeletion(associationContext, smContext, upf, session, remoteSEID)
 	return err
 }
 
@@ -1204,7 +1207,9 @@ func (p *Processor) deletePfcpSession(
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseSuccess}
 		return
 	}
-	response, err := p.requestSessionDeletion(associationContext, upf, sessionContext.LocalSEID, sessionContext.RemoteSEID)
+	response, err := p.requestSessionDeletion(
+		associationContext, smContext, upf, sessionContext, sessionContext.RemoteSEID,
+	)
 	if err != nil {
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseFailed, Err: err}
 		return

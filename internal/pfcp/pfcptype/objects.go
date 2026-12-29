@@ -14,6 +14,10 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 )
 
+// CauseMoreUsageReports accepts deletion with further usage to follow
+// (TS 29.244 Table 8.2.1-1). The pinned go-pfcp lacks this cause.
+const CauseMoreUsageReports uint8 = 2
+
 const (
 	NodeIdTypeIpv4Address uint8 = iota
 	NodeIdTypeIpv6Address
