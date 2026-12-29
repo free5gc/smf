@@ -54,7 +54,7 @@ func main() {
 	rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	if err := app.Run(os.Args); err != nil {
-		logger.MainLog.Errorf("SMF Run error: %v\n", err)
+		logger.MainLog.Fatalf("SMF Run error: %v", err)
 	}
 }
 
