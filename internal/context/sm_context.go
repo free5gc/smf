@@ -194,6 +194,9 @@ type SMContext struct {
 
 	// QoS
 	PendingPolicyAllocation *PolicyAllocation
+	PendingUEModification   *UEModification
+	// NAS rule deletions still to be acknowledged by the UE (TS 29.512 4.2.4.15).
+	PendingQoSRuleRemovals  map[string]uint8
 	defRuleID               uint8
 	QoSRuleIDGenerator      *idgenerator.IDGenerator
 	PacketFilterIDGenerator *idgenerator.IDGenerator

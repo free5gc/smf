@@ -44,7 +44,7 @@ func (p *Processor) lockPolicyUpdate(
 		sm.SMLock.Lock()
 		pending := sm.PendingPolicyAllocation
 		if pending == nil {
-			if sm.T3591 != nil {
+			if sm.T3591 != nil || sm.PendingUEModification != nil {
 				unlock()
 				return nil, http.StatusConflict
 			}
@@ -259,13 +259,18 @@ func (p *Processor) requestPolicyAllocation(sm *smf_context.SMContext, allocatio
 	}
 
 	allocation.Timer = time.AfterFunc(policyAllocationTimeout, func() {
-		withPolicyAllocation(sm, allocation, func() {
-			if !allocation.RANComplete {
+		withModificationLock(sm, func() {
+			if sm.PendingPolicyAllocation == allocation && !allocation.RANComplete {
 				p.failPolicyAllocation(sm, true)
 			}
 		})
 	})
-	p.startPolicyAllocationT3591(sm, allocation, nas)
+	p.startModificationTimer(sm, nas, func() {
+		if sm.PendingPolicyAllocation == allocation {
+			p.failPolicyAllocation(sm, true)
+		}
+	})
+	allocation.NASTimer = sm.T3591
 	return nil
 }
 
@@ -462,7 +467,7 @@ func (p *Processor) restorePolicyAllocation(sm *smf_context.SMContext, allocatio
 }
 
 // Timer callbacks share the N2 handler's lock order and ignore obsolete procedures.
-func withPolicyAllocation(sm *smf_context.SMContext, allocation *smf_context.PolicyAllocation, apply func()) {
+func withModificationLock(sm *smf_context.SMContext, apply func()) {
 	upi := smf_context.GetUserPlaneInformation()
 	if upi != nil {
 		upi.Mu.RLock()
@@ -470,13 +475,11 @@ func withPolicyAllocation(sm *smf_context.SMContext, allocation *smf_context.Pol
 	}
 	sm.SMLock.Lock()
 	defer sm.SMLock.Unlock()
-	if sm.PendingPolicyAllocation == allocation {
-		apply()
-	}
+	apply()
 }
 
-func (p *Processor) startPolicyAllocationT3591(
-	sm *smf_context.SMContext, allocation *smf_context.PolicyAllocation, nas []byte,
+func (p *Processor) startModificationTimer(
+	sm *smf_context.SMContext, nas []byte, abort func(),
 ) {
 	config := factory.SmfConfig.Configuration.T3591
 	if config == nil || !config.Enable {
@@ -485,8 +488,8 @@ func (p *Processor) startPolicyAllocationT3591(
 	nas = slices.Clone(nas)
 	var timer *smf_context.Timer
 	timer = smf_context.NewTimer(config.ExpireTime, policyAllocationNASRetries, func(_ int32) {
-		withPolicyAllocation(sm, allocation, func() {
-			if sm.T3591 != timer {
+		withModificationLock(sm, func() {
+			if sm.T3591 != timer || smf_context.GetSMContextByRef(sm.Ref) != sm {
 				return
 			}
 			if err := p.transferPolicyAllocation(sm, nas, nil); err != nil {
@@ -494,16 +497,15 @@ func (p *Processor) startPolicyAllocationT3591(
 			}
 		})
 	}, func() {
-		withPolicyAllocation(sm, allocation, func() {
+		withModificationLock(sm, func() {
 			if sm.T3591 == timer {
 				sm.T3591 = nil
-				sm.Log.Warn("T3591 expired five times; abort policy modification")
-				p.failPolicyAllocation(sm, true)
+				sm.Log.Warn("T3591 expired five times; abort modification")
+				abort()
 			}
 		})
 	})
 	sm.T3591 = timer
-	allocation.NASTimer = timer
 }
 
 func (p *Processor) completePolicyAllocationFromN1(sm *smf_context.SMContext) {

@@ -86,6 +86,7 @@ func (p *Processor) releaseAfterUncertainModification(
 		work.n4Released = true
 		sm.PFCPReleaseDone = true
 		sm.StopT3591()
+		sm.PendingUEModification = nil
 		sm.StopT3592()
 		sm.SetState(smf_context.InActivePending)
 		p.queueNFCleanup(sm).deregisterUECM = true
