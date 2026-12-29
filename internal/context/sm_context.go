@@ -95,7 +95,9 @@ type UsageReport struct {
 	UplinkPktNum   uint64
 	DownlinkPktNum uint64
 
-	ReportTpye models.Chf_ConvCharging_TriggerType
+	ReportTpye        models.Chf_ConvCharging_TriggerType
+	AdditionalTrigger models.Chf_ConvCharging_TriggerType
+	TriggerTime       time.Time
 }
 
 var TeidGenerator *idgenerator.IDGenerator

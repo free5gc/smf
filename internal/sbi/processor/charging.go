@@ -257,6 +257,31 @@ func (p *Processor) ReportUsageAndUpdateQuota(smContext *smf_context.SMContext) 
 	}
 }
 
+// TS 32.255 Tables 5.2.1.4.1 and 5.2.1.4.2. A deferred flow limit
+// closes a usage container for the next immediate event or Release.
+func usageCategory(
+	level smf_context.ChargingLevel, reason models.Chf_ConvCharging_TriggerType,
+) models.Chf_ConvCharging_TriggerCategory {
+	if level == smf_context.FlowCharging && reason == models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT {
+		return models.Chf_ConvCharging_TriggerCategory_DEFERRED_REPORT
+	}
+	return models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT
+}
+
+func hasImmediateUsage(sm *smf_context.SMContext, reports []smf_context.UsageReport) bool {
+	for _, report := range reports {
+		info := sm.ChargingInfo[report.UrrId]
+		if info == nil || report.ReportTpye == "" {
+			continue
+		}
+		if report.AdditionalTrigger != "" ||
+			usageCategory(info.ChargingLevel, report.ReportTpye) == models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT {
+			return true
+		}
+	}
+	return false
+}
+
 func buildMultiUnitUsage(
 	smContext *smf_context.SMContext, reports []smf_context.UsageReport,
 ) []models.Chf_ConvCharging_MultipleUnitUsage {
@@ -273,8 +298,6 @@ func buildMultiUnitUsage(
 	for _, ur := range reports {
 		logger.ChargingLog.Debugf("Processing Usage Report: URR ID=%d, ReportType=%s", ur.UrrId, ur.ReportTpye)
 		if ur.ReportTpye != "" {
-			var triggers []models.Chf_ConvCharging_Trigger
-
 			chgInfo := smContext.ChargingInfo[ur.UrrId]
 			if chgInfo == nil {
 				var urrRule *smf_context.URR
@@ -310,28 +333,22 @@ func buildMultiUnitUsage(
 					ur.UrrId, chgInfo.RatingGroup, ur.UpfId, chgInfo.UpfId, ur.ReportTpye)
 			}
 
-			if chgInfo.ChargingLevel == smf_context.FlowCharging &&
-				ur.ReportTpye == models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT {
-				triggers = []models.Chf_ConvCharging_Trigger{
-					{
-						TriggerType:     ur.ReportTpye,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_DEFERRED_REPORT,
-					},
-				}
-			} else {
-				triggers = []models.Chf_ConvCharging_Trigger{
-					{
-						TriggerType:     ur.ReportTpye,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
-					},
-				}
+			category := usageCategory(chgInfo.ChargingLevel, ur.ReportTpye)
+			triggers := []models.Chf_ConvCharging_Trigger{{TriggerType: ur.ReportTpye, TriggerCategory: category}}
+			if ur.AdditionalTrigger != "" {
+				triggers = append(triggers, models.Chf_ConvCharging_Trigger{
+					TriggerType: ur.AdditionalTrigger, TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
+				})
 			}
 
 			rg := chgInfo.RatingGroup
 			logger.ChargingLog.Debugf("Receive Usage Report from URR[%d], Rating Group[%d], ReportUpfId=%s, "+
 				"ChargingInfoUpfId=%s, ChargingMethod=%v",
 				ur.UrrId, rg, ur.UpfId, chgInfo.UpfId, chgInfo.ChargingMethod)
-			triggerTime := time.Now()
+			triggerTime := ur.TriggerTime
+			if triggerTime.IsZero() {
+				triggerTime = time.Now()
+			}
 
 			uu := models.Chf_ConvCharging_UsedUnitContainer{
 				QuotaManagementIndicator: chgInfo.ChargingMethod,
@@ -582,10 +599,6 @@ func stopChargingTimers(sm *smf_context.SMContext) {
 		if info == nil {
 			continue
 		}
-		if info.VolumeLimitExpiryTimer != nil {
-			info.VolumeLimitExpiryTimer.Stop()
-			info.VolumeLimitExpiryTimer = nil
-		}
 		if info.EventLimitExpiryTimer != nil {
 			info.EventLimitExpiryTimer.Stop()
 			info.EventLimitExpiryTimer = nil
@@ -597,7 +610,7 @@ func stopChargingTimers(sm *smf_context.SMContext) {
 // for its retry is held back; send it once the session can account again, since an
 // online UPF that exhausted its quota will not report again by itself.
 func (p *Processor) flushPendingUsage(sm *smf_context.SMContext) map[chargingOwner]bool {
-	if len(sm.UrrReports) == 0 || sm.ChargingReleaseRequested() {
+	if sm.ChargingReleaseRequested() || !hasImmediateUsage(sm, sm.UrrReports) {
 		return nil
 	}
 	if _, pending := p.chargingWork.Load(sm.Ref); pending {

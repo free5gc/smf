@@ -215,7 +215,7 @@ func TestChargingRenewalAppliesTriggerSettingsFromCHF(t *testing.T) {
 	}
 }
 
-func TestChargingRenewalKeepsTimersUntilCHFReplacesTriggers(t *testing.T) {
+func TestChargingRenewalKeepsVolumeLimitAndEventTimerUntilCHFReplacesTriggers(t *testing.T) {
 	p, sm, upfs := quotaChargingSession(t, 1)
 	info := quotaInfo(upfs[0].UUID())
 	info.Triggers = []models.Chf_ConvCharging_Trigger{
@@ -228,27 +228,23 @@ func TestChargingRenewalKeepsTimersUntilCHFReplacesTriggers(t *testing.T) {
 	charging := sm.ChargingInfo[1]
 	sm.SMLock.Lock()
 	defer sm.SMLock.Unlock()
-	defer func() {
-		if charging.VolumeLimitExpiryTimer != nil {
-			charging.VolumeLimitExpiryTimer.Stop()
-		}
-		if charging.EventLimitExpiryTimer != nil {
-			charging.EventLimitExpiryTimer.Stop()
-		}
-	}()
+	defer stopChargingTimers(sm)
+	rule := sm.UrrTable[upfs[0].UUID()][1].Rule
 	p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
-	volumeTimer, eventTimer := charging.VolumeLimitExpiryTimer, charging.EventLimitExpiryTimer
-	require.NotNil(t, volumeTimer)
+	eventTimer := charging.EventLimitExpiryTimer
+	require.Equal(t, uint64(3600), rule.VolumeThreshold)
 	require.NotNil(t, eventTimer)
 
 	info.Triggers = nil
 	p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
-	assert.Same(t, volumeTimer, charging.VolumeLimitExpiryTimer)
+	assert.Equal(t, uint64(3600), rule.VolumeThreshold)
+	assert.True(t, rule.ReportingTrigger.HasVOLTH())
 	assert.Same(t, eventTimer, charging.EventLimitExpiryTimer)
 
 	info.Triggers = []models.Chf_ConvCharging_Trigger{}
 	p.updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{info})
-	assert.Nil(t, charging.VolumeLimitExpiryTimer)
+	assert.Zero(t, rule.VolumeThreshold)
+	assert.False(t, rule.ReportingTrigger.HasVOLTH())
 	assert.Nil(t, charging.EventLimitExpiryTimer)
 }
 
@@ -672,13 +668,12 @@ func TestRetiredTIUsageDoesNotRequestNewQuota(t *testing.T) {
 	require.NotNil(t, usages[0].RequestedUnit, "retiring TI must not suppress the live service's credit request")
 }
 
-func TestDeletingTIURRStopsTimersButKeepsFinalChargingIdentity(t *testing.T) {
+func TestDeletingTIURRStopsEventTimerButKeepsFinalChargingIdentity(t *testing.T) {
 	const upfID = "upf-ti"
 	info := &smf_context.ChargingInfo{
 		UpfId: upfID, RatingGroup: 6,
 		ChargingMethod: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING,
 	}
-	info.VolumeLimitExpiryTimer = smf_context.NewTimer(time.Hour, 1, func(int32) {}, func() {})
 	info.EventLimitExpiryTimer = smf_context.NewTimer(time.Hour, 1, func(int32) {}, func() {})
 	sm := &smf_context.SMContext{
 		ChargingInfo: map[uint32]*smf_context.ChargingInfo{10: info},
@@ -690,7 +685,6 @@ func TestDeletingTIURRStopsTimersButKeepsFinalChargingIdentity(t *testing.T) {
 		}},
 	}
 	sm.DeleteFromUrrTable(upfID, 10)
-	require.Nil(t, info.VolumeLimitExpiryTimer)
 	require.Nil(t, info.EventLimitExpiryTimer)
 	require.Same(t, info, sm.ChargingInfo[10])
 	usages := buildMultiUnitUsage(sm, sm.UrrReports)

@@ -103,11 +103,15 @@ func (p *Processor) HandleSessionReportRequest(
 			logger.PfcpLog.Error("PFCP Session Report Request has USAR but no Usage Report")
 			return ie.CauseMandatoryIEMissing, remoteSEID
 		}
+		first := len(smContext.UrrReports)
 		if err := smContext.HandleReportsAtomically(request.UsageReport, upfNodeID, ""); err != nil {
 			logger.PfcpLog.Errorf("decode PFCP Session Report Usage Report: %v", err)
 			return ie.CauseMandatoryIEIncorrect, remoteSEID
 		}
-		p.ReportUsageAndUpdateQuota(smContext)
+		p.adjustDeferredThresholds(smContext, upf, smContext.UrrReports[first:])
+		if hasImmediateUsage(smContext, smContext.UrrReports[first:]) {
+			p.ReportUsageAndUpdateQuota(smContext)
+		}
 	}
 
 	return ie.CauseRequestAccepted, remoteSEID

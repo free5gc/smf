@@ -29,6 +29,8 @@ type PFCPState struct {
 	barList []*smf_context.BAR
 	qerList []*smf_context.QER
 	urrList []*smf_context.URR
+	// Threshold-only changes must not reissue the forwarding quota or validity time.
+	thresholdUpdates []*ie.IE
 }
 
 func (state *PFCPState) addPDRs(pdrs ...*smf_context.PDR) {
@@ -619,6 +621,10 @@ func (p *Processor) sendSessionModificationRequest(
 	)
 	if err != nil {
 		return nil, fmt.Errorf("build PFCP Session Modification Request: %w", err)
+	}
+	if len(state.thresholdUpdates) != 0 {
+		request.UpdateURR = append(request.UpdateURR, state.thresholdUpdates...)
+		request.SetLength()
 	}
 	client, ok := p.getActivePFCPClient().(SessionModificationPFCPClient)
 	if !ok {
