@@ -3,6 +3,7 @@ package context
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/wmnsk/go-pfcp/ie"
 
@@ -58,6 +59,13 @@ func (smContext *SMContext) handleReports(
 		return errors.Join(decodeErrors...)
 	}
 	for _, report := range decoded {
+		// Resolve VOLTH before a later grant can change the trigger settings.
+		if reportType == "" && report.ReportTpye == models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD {
+			info := smContext.ChargingInfo[report.UrrId]
+			if info != nil && info.UpfId == report.UpfId && info.VolumeLimit > 0 {
+				info.applyVolumeThreshold(&report)
+			}
+		}
 		logger.PduSessLog.Tracef(
 			"[HandleReports] URRID=%d, UpfId=%s, ReportType=%s, TotalVol=%d, UlVol=%d, DlVol=%d",
 			report.UrrId, report.UpfId, report.ReportTpye, report.TotalVolume,
@@ -66,6 +74,26 @@ func (smContext *SMContext) handleReports(
 		smContext.UrrReports = append(smContext.UrrReports, report)
 	}
 	return errors.Join(decodeErrors...)
+}
+
+// A single PFCP threshold may close a volume interval and also require an
+// immediate quota update. Keep both triggers on the same usage container.
+func (info *ChargingInfo) applyVolumeThreshold(report *UsageReport) {
+	if info.QuotaThreshold != 0 && info.QuotaThreshold < info.VolumeLimit && report.TotalVolume < info.VolumeLimit {
+		return
+	}
+	report.ReportTpye = models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT
+	report.TriggerTime = time.Now()
+	if info.QuotaThreshold == 0 {
+		return
+	}
+	if info.QuotaThreshold <= info.VolumeLimit || report.TotalVolume >= info.QuotaThreshold {
+		if report.AdditionalTrigger == "" {
+			report.AdditionalTrigger = models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD
+		}
+	} else {
+		info.QuotaThreshold -= report.TotalVolume
+	}
 }
 
 func usageReportFromIE(
@@ -116,6 +144,13 @@ func usageReportFromIE(
 	}
 	if override != "" {
 		report.ReportTpye = override
+	} else if triggerIE.HasVOLTH() {
+		switch {
+		case triggerIE.HasVOLQU():
+			report.AdditionalTrigger = models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED
+		case triggerIE.HasQUVTI():
+			report.AdditionalTrigger = models.Chf_ConvCharging_TriggerType_VALIDITY_TIME
+		}
 	}
 	if volumeIE == nil {
 		logger.PduSessLog.Warnf("Usage Report missing Volume Measurement for URRID[%d]", urrID)

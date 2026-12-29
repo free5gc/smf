@@ -118,29 +118,25 @@ func (p *Processor) updateGrantedQuotaForRules(
 		configured := chgInfo.QuotaReportingTriggers
 		const quotaTriggers = pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU | pfcptype.RPT_TRIG_QUVTI
 		// Keep any default triggers already configured on the URR when the CHF is silent.
+		// A VOLTH installed solely for a volume limit is not a quota preference.
+		if chgInfo.VolumeLimit != 0 {
+			trigger.Flags &^= pfcptype.RPT_TRIG_VOLTH
+		}
 		configured.Flags |= trigger.Flags & quotaTriggers
 		trigger.Flags &^= quotaTriggers
 		online := chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING
 
+		// TS 29.244 clauses 5.2.2.2.1 and 8.2.13. Both CHF triggers use
+		// VOLTH. Arm the earlier threshold, independently of forwarding quota.
+		chgInfo.QuotaThreshold = quotaThreshold(ui, urr, chgInfo, configured.HasVOLTH(), online)
+		urr.VolumeThreshold = chgInfo.QuotaThreshold
 		urr.VolumeThresholdIsTotal = online
-		previousThreshold := urr.VolumeThreshold
-		urr.VolumeThreshold = 0
-		if configured.HasVOLTH() {
-			if !online {
-				urr.VolumeThreshold = ui.VolumeQuotaThreshold
-				if ui.Triggers == nil && urr.VolumeThreshold == 0 {
-					urr.VolumeThreshold = previousThreshold
-				}
-			} else if ui.VolumeQuotaThreshold > 0 && ui.GrantedUnit != nil && ui.GrantedUnit.TotalVolume > 0 {
-				// TS 32.290 5.4.2 specifies remaining quota; PFCP expects consumed volume.
-				// gtp5g treats zero as disabled. Use its smallest active threshold
-				// so the next traffic packet reports an already reached threshold.
-				quota := ui.GrantedUnit.TotalVolume
-				urr.VolumeThreshold = max(uint64(1), quota-min(quota, ui.VolumeQuotaThreshold))
-			}
-			if urr.VolumeThreshold > 0 {
-				trigger.SetVOLTH()
-			}
+		if limit := chgInfo.VolumeLimit; limit > 0 && (urr.VolumeThreshold == 0 || limit <= urr.VolumeThreshold) {
+			urr.VolumeThreshold = limit
+			urr.VolumeThresholdIsTotal = true
+		}
+		if urr.VolumeThreshold > 0 {
+			trigger.SetVOLTH()
 		}
 
 		urr.QuotaValidityTime = 0
@@ -172,16 +168,40 @@ func (p *Processor) updateGrantedQuotaForRules(
 	}
 }
 
+func quotaThreshold(
+	ui models.Chf_ConvCharging_MultipleUnitInformation, urr *smf_context.URR, info *smf_context.ChargingInfo,
+	enabled, online bool,
+) uint64 {
+	if !enabled {
+		return 0
+	}
+	if !online {
+		if ui.Triggers == nil && ui.VolumeQuotaThreshold == 0 {
+			if info.VolumeLimit != 0 {
+				return info.QuotaThreshold
+			}
+			return urr.VolumeThreshold
+		}
+		return ui.VolumeQuotaThreshold
+	}
+	if ui.VolumeQuotaThreshold == 0 || ui.GrantedUnit == nil || ui.GrantedUnit.TotalVolume == 0 {
+		return 0
+	}
+	// TS 32.290 5.4.2 specifies remaining quota. PFCP expects consumed volume.
+	// gtp5g treats zero as disabled, so use the smallest active threshold.
+	quota := ui.GrantedUnit.TotalVolume
+	return max(uint64(1), quota-min(quota, ui.VolumeQuotaThreshold))
+}
+
 func (p *Processor) replaceChargingTriggers(
 	sm *smf_context.SMContext, upfID string, urr *smf_context.URR, info *smf_context.ChargingInfo,
 	triggers []models.Chf_ConvCharging_Trigger,
 ) {
 	info.QuotaReportingTriggers = pfcptype.ReportingTrigger{}
-	for _, timer := range []**smf_context.Timer{&info.VolumeLimitExpiryTimer, &info.EventLimitExpiryTimer} {
-		if *timer != nil {
-			(*timer).Stop()
-			*timer = nil
-		}
+	info.VolumeLimit = 0
+	if info.EventLimitExpiryTimer != nil {
+		info.EventLimitExpiryTimer.Stop()
+		info.EventLimitExpiryTimer = nil
 	}
 	for _, trigger := range triggers {
 		switch trigger.TriggerType {
@@ -192,25 +212,25 @@ func (p *Processor) replaceChargingTriggers(
 		case models.Chf_ConvCharging_TriggerType_VALIDITY_TIME:
 			info.QuotaReportingTriggers.SetQUVTI()
 		case models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT:
-			// Preserve the existing immediate session and deferred flow reporting.
-			if info.ChargingLevel == smf_context.PduSessionCharging &&
-				trigger.TriggerCategory == models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT {
-				p.startChargingReportTimer(sm, upfID, urr, &info.VolumeLimitExpiryTimer, trigger.VolumeLimit, true)
-			} else if info.ChargingLevel == smf_context.FlowCharging &&
-				trigger.TriggerCategory == models.Chf_ConvCharging_TriggerCategory_DEFERRED_REPORT {
-				p.startChargingReportTimer(sm, upfID, urr, &info.VolumeLimitExpiryTimer, trigger.VolumeLimit, false)
+			if trigger.TriggerCategory == usageCategory(info.ChargingLevel, trigger.TriggerType) {
+				// TS 32.291 Table 6.1.6.2.1.7-1 uses volumeLimit64 since v2.
+				// The generated model represents an absent field as zero.
+				info.VolumeLimit = trigger.VolumeLimit64
+				if info.VolumeLimit == 0 && trigger.VolumeLimit > 0 {
+					info.VolumeLimit = uint64(trigger.VolumeLimit)
+				}
 			}
 		case models.Chf_ConvCharging_TriggerType_MAX_NUMBER_OF_CHANGES_IN_CHARGING_CONDITIONS:
 			if info.ChargingLevel == smf_context.PduSessionCharging {
-				p.startChargingReportTimer(sm, upfID, urr, &info.EventLimitExpiryTimer, trigger.EventLimit, true)
+				p.startEventLimitTimer(sm, upfID, urr, info, trigger.EventLimit)
 			}
 		}
 	}
 }
 
-func (p *Processor) startChargingReportTimer(
+func (p *Processor) startEventLimitTimer(
 	sm *smf_context.SMContext, upfID string, urr *smf_context.URR,
-	slot **smf_context.Timer, seconds int32, immediate bool,
+	info *smf_context.ChargingInfo, seconds int32,
 ) {
 	if seconds <= 0 {
 		return
@@ -220,22 +240,61 @@ func (p *Processor) startChargingReportTimer(
 		sm.SMLock.Lock()
 		defer sm.SMLock.Unlock()
 		// A replaced timer can already be waiting for SMLock.
-		if *slot != timer {
+		if info.EventLimitExpiryTimer != timer {
 			return
 		}
 		timer.Stop()
-		*slot = nil
+		info.EventLimitExpiryTimer = nil
 		if !chargingRuleLive(sm, upfID, urr) {
 			return
 		}
 		if upf := smf_context.GetUpfById(upfID); upf != nil {
-			p.QueryReport(sm, upf, []*smf_context.URR{urr}, models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT)
-			if immediate {
-				p.ReportUsageAndUpdateQuota(sm)
-			}
+			p.QueryReport(sm, upf, []*smf_context.URR{urr},
+				models.Chf_ConvCharging_TriggerType_MAX_NUMBER_OF_CHANGES_IN_CHARGING_CONDITIONS)
+			p.ReportUsageAndUpdateQuota(sm)
 		}
 	}, func() {})
-	*slot = timer
+	info.EventLimitExpiryTimer = timer
+}
+
+// TS 29.244 clause 5.2.2.3.1: the UPF repeats the threshold after VOLTH
+// but deducts usage from the quota. If a deferred interval leaves less than
+// one interval before the quota threshold, move only the next report forward.
+func (p *Processor) adjustDeferredThresholds(
+	sm *smf_context.SMContext, upf *smf_context.UPF, reports []smf_context.UsageReport,
+) {
+	state := &PFCPState{upf: upf}
+	updates := make(map[*smf_context.URR]uint64)
+	for _, report := range reports {
+		if report.ReportTpye != models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT || report.AdditionalTrigger != "" {
+			continue
+		}
+		info := sm.ChargingInfo[report.UrrId]
+		if info == nil || info.ChargingLevel != smf_context.FlowCharging || info.QuotaThreshold == 0 ||
+			info.QuotaThreshold >= info.VolumeLimit || info.UpfId != upf.UUID() {
+			continue
+		}
+		entry := sm.UrrTable[info.UpfId][report.UrrId]
+		if entry == nil || entry.Rule == nil || entry.State != smf_context.RULE_CREATE || entry.RefCount <= 0 ||
+			entry.Rule.VolumeThreshold == info.QuotaThreshold || updates[entry.Rule] != 0 {
+			continue
+		}
+		updates[entry.Rule] = info.QuotaThreshold
+		state.thresholdUpdates = append(state.thresholdUpdates, ie.NewUpdateURR(
+			ie.NewURRID(report.UrrId), ie.NewVolumeThreshold(0x01, info.QuotaThreshold, 0, 0)))
+	}
+	if len(updates) == 0 {
+		return
+	}
+	result := make(chan SendPfcpResult, 1)
+	p.modifyExistingPfcpSession(sm, state, result, "")
+	if err := (<-result).Err; err != nil {
+		logger.ChargingLog.Warnf("Adjust volume threshold after deferred report: %v", err)
+		return
+	}
+	for rule, threshold := range updates {
+		rule.VolumeThreshold = threshold
+	}
 }
 
 func chargingRuleLive(sm *smf_context.SMContext, upfID string, rule *smf_context.URR) bool {

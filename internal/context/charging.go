@@ -264,12 +264,14 @@ func (smContext *SMContext) PendingChargingRequest(requestType RequestType) (
 }
 
 type ChargingInfo struct {
-	ChargingMethod         models.Chf_ConvCharging_QuotaManagementIndicator
-	VolumeLimitExpiryTimer *Timer
-	EventLimitExpiryTimer  *Timer
-	ChargingLevel          ChargingLevel
-	RatingGroup            int32
-	UpfId                  string
+	ChargingMethod models.Chf_ConvCharging_QuotaManagementIndicator
+	// VOLUME_LIMIT and QUOTA_THRESHOLD share one PFCP Volume Threshold.
+	VolumeLimit           uint64 // Total octets per reporting interval.
+	QuotaThreshold        uint64 // Octets left before the quota threshold report.
+	EventLimitExpiryTimer *Timer
+	ChargingLevel         ChargingLevel
+	RatingGroup           int32
+	UpfId                 string
 	// QuotaReportingTriggers holds the CHF preferences even when the current
 	// grant or UPF capabilities do not allow a trigger to be provisioned.
 	QuotaReportingTriggers pfcptype.ReportingTrigger
