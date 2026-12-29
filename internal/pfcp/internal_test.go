@@ -124,6 +124,9 @@ func TestHandleAssociationSetupRequestUsesStateManager(t *testing.T) {
 
 	response, afterResponse := s.handleAssociationSetupRequest(request, testPeerAddr)
 	assertCause(t, response.Cause, ie.CauseRequestAccepted)
+	if response.CPFunctionFeatures == nil || !response.CPFunctionFeatures.HasARDR() {
+		t.Fatal("Association Setup Response missing ARDR")
+	}
 	if got := state.features; len(got) != 2 || got[0] != 0x10 || got[1] != 0x02 {
 		t.Fatalf("UP Function Features = %x, want 1002", got)
 	}
@@ -254,6 +257,9 @@ func TestHandleAssociationUpdateRequestUsesStateManager(t *testing.T) {
 	if response.NodeID == nil || response.CPFunctionFeatures == nil {
 		t.Fatal("accepted response is missing local Node ID or CP Function Features")
 	}
+	if !response.CPFunctionFeatures.HasARDR() {
+		t.Fatal("CP Function Features missing ARDR")
+	}
 	if afterResponse == nil {
 		t.Fatal("accepted release update did not return afterResponse")
 	}
@@ -383,6 +389,9 @@ func TestSendAssociationSetupRequest(t *testing.T) {
 		}
 		if request.NodeID == nil || request.RecoveryTimeStamp == nil {
 			return nil, fmt.Errorf("Association Setup Request is missing mandatory IE(s)")
+		}
+		if request.CPFunctionFeatures == nil || !request.CPFunctionFeatures.HasARDR() {
+			return nil, fmt.Errorf("Association Setup Request missing ARDR")
 		}
 		return message.NewAssociationSetupResponse(
 			request.Sequence(),

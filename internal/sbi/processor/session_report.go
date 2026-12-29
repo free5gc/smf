@@ -25,6 +25,11 @@ func (p *Processor) HandleSessionReportRequest(
 	}
 
 	localSEID := request.SEID()
+	// Release owns SMLock until deletion completes. Account final usage
+	// without starting another quota update or waiting on the same lock.
+	if pending, ok := p.deletionReports.Load(localSEID); ok {
+		return pending.(*deletionReports).handle(request, remote)
+	}
 	smContext := smf_context.GetSMContextBySEID(localSEID)
 	if smContext == nil {
 		// TS 29.244 5.8.3: a report from a UPF without an established PFCP
@@ -56,6 +61,10 @@ func (p *Processor) HandleSessionReportRequest(
 		return ie.CauseNoEstablishedPFCPAssociation, 0
 	}
 	remoteSEID = pfcpContext.RemoteSEID
+	if remoteSEID == 0 {
+		// Deletion finished while the SM context is still awaiting cleanup.
+		return ie.CauseSessionContextNotFound, 0
+	}
 
 	if request.ReportType == nil {
 		logger.PfcpLog.Error("PFCP Session Report Request is missing Report Type")

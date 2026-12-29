@@ -10,6 +10,7 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 
 	business_metrics "github.com/free5gc/smf/internal/metrics/business"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 )
 
 // pfcpRequestTypes pins the message_type label to a fixed set instead of go-pfcp's
@@ -84,6 +85,9 @@ func pfcpResultLabel(request message.Message, response message.Message, err erro
 	cause, err := causeIE.Cause()
 	if err != nil {
 		return business_metrics.PFCP_RESULT_ERROR
+	}
+	if response.MessageType() == message.MsgTypeSessionDeletionResponse && cause == pfcptype.CauseMoreUsageReports {
+		return business_metrics.PFCP_RESULT_SUCCESS
 	}
 	if cause != ie.CauseRequestAccepted {
 		return business_metrics.PFCP_RESULT_REJECTED

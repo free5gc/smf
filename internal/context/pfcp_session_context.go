@@ -41,6 +41,9 @@ type PFCPSessionContext struct {
 	UPF        *UPF
 	LocalSEID  uint64
 	RemoteSEID uint64
+	// A UPF can send session reports from a UP F-SEID address distinct
+	// from its association Node ID (TS 29.244 5.8.1).
+	RemoteIPv4, RemoteIPv6 net.IP
 	// TS 29.244 V17.10.0, 6.4: a lost response does not establish the remote
 	// outcome. Our policy is to stop new rule requests until session recovery;
 	// deletion remains available. Access is serialized with session work.
@@ -71,6 +74,7 @@ const (
 // V17.10.0, 6.3.4.2-3); it does not confirm any pending rule operation.
 func (pfcpSessionContext *PFCPSessionContext) ForgetRemoteSession() {
 	pfcpSessionContext.RemoteSEID = 0
+	pfcpSessionContext.RemoteIPv4, pfcpSessionContext.RemoteIPv6 = nil, nil
 	pfcpSessionContext.RuleStateError = nil
 	pfcpSessionContext.chosenFTEIDs = nil
 	pfcpSessionContext.trafficEndpoints = nil

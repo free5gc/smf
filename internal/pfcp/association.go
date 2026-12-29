@@ -12,6 +12,9 @@ import (
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 )
 
+// TS 29.244 8.2.58, octet 5 bit 7: additional reports on session deletion.
+const cpFeatureARDR = 1 << 6
+
 // AssociationStateManager isolates PFCP protocol handling from SMF context.
 // The runtime adapter will look up configured UPFs, update association state,
 // and return any restart-recovery work as afterResponse.
@@ -39,7 +42,7 @@ func (s *PfcpServer) handleAssociationSetupRequest(
 ) (*message.AssociationSetupResponse, func()) {
 	responseIEs := []*ie.IE{
 		ie.NewCause(ie.CauseMandatoryIEMissing),
-		ie.NewCPFunctionFeatures(0),
+		ie.NewCPFunctionFeatures(cpFeatureARDR),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
 	}
 	if localNodeID := s.localNodeIDIE(); localNodeID != nil {
@@ -98,7 +101,7 @@ func (s *PfcpServer) handleAssociationUpdateRequest(
 ) (*message.AssociationUpdateResponse, func()) {
 	responseIEs := []*ie.IE{
 		ie.NewCause(ie.CauseMandatoryIEMissing),
-		ie.NewCPFunctionFeatures(0),
+		ie.NewCPFunctionFeatures(cpFeatureARDR),
 	}
 	if localNodeID := s.localNodeIDIE(); localNodeID != nil {
 		responseIEs = append([]*ie.IE{localNodeID}, responseIEs...)
@@ -237,7 +240,7 @@ func (s *PfcpServer) SendAssociationSetupRequest(
 		0, // TxTransaction assigns the final 24-bit sequence number.
 		s.localNodeIDIE(),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
-		ie.NewCPFunctionFeatures(0),
+		ie.NewCPFunctionFeatures(cpFeatureARDR),
 	)
 	received, err := s.sendRequest(ctx, request, addr)
 	if err != nil {

@@ -63,8 +63,12 @@ func (smContext *SMContext) handleReports(
 			report.UrrId, report.UpfId, report.ReportTpye, report.TotalVolume,
 			report.UplinkVolume, report.DownlinkVolume,
 		)
-		smContext.UrrReports = append(smContext.UrrReports, report)
 	}
+	// SMLock serializes the lifecycle, but parallel UPF deletion workers
+	// and their Session Report Requests can append to the same PDU session.
+	smContext.chargingMu.Lock()
+	smContext.UrrReports = append(smContext.UrrReports, decoded...)
+	smContext.chargingMu.Unlock()
 	return errors.Join(decodeErrors...)
 }
 

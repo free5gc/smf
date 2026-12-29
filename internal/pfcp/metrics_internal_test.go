@@ -67,6 +67,12 @@ func TestPfcpResultLabel(t *testing.T) {
 			want:     business_metrics.PFCP_RESULT_SUCCESS,
 		},
 		{
+			name:     "deletion accepted with additional reports",
+			request:  message.NewSessionDeletionRequest(0, 0, 1, 0, 0),
+			response: message.NewSessionDeletionResponse(0, 0, 1, 0, 0, ie.NewCause(2)),
+			want:     business_metrics.PFCP_RESULT_SUCCESS,
+		},
+		{
 			name:     "rejected by the UPF",
 			request:  establishment,
 			response: message.NewSessionEstablishmentResponse(0, 0, 1, 0, 0, ie.NewCause(ie.CauseNoResourcesAvailable)),
