@@ -126,3 +126,17 @@ func TestBitRateToKbpsPreservesFractionBeforeScaling(t *testing.T) {
 		})
 	}
 }
+
+func TestStringToBitRate(t *testing.T) {
+	for bitrate, bps := range map[string]int64{
+		"1000 bps": 1000, "64 Kbps": 64000, "2 Mbps": 2000000, "3 Gbps": 3000000000, "4 Tbps": 4000000000000,
+		"64.000000 Kbps": 64000, "0.5 Mbps": 500000, "1.5 bps": 1,
+		"": 0, "64": 0, "-1 Kbps": 0, "x Kbps": 0, "1 kbps": 0,
+	} {
+		t.Run(bitrate, func(t *testing.T) {
+			if got := util.StringToBitRate(bitrate); got.Value != bps {
+				t.Errorf("StringToBitRate(%q) = %d, expect %d", bitrate, got.Value, bps)
+			}
+		})
+	}
+}

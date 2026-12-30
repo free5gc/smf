@@ -37,3 +37,22 @@ func TestBuildPDUSessionResourceModifyRequestTransferWithoutQosFlow(t *testing.T
 		})
 	}
 }
+
+// A BitRate of the PCF may have a fraction (TS 29.571 5.5.2). The NG-RAN must
+// get it in the GBR QoS Flow Information as it gets a whole number.
+func TestModifyRequestTransferReadsDecimalBitRates(t *testing.T) {
+	smContext := newGSMTestContext()
+	smContext.AdditionalQosFlows = map[uint8]*QoSFlow{2: NewQoSFlow(2, &models.Pcf_SMPolCtrl_QosData{
+		Var5qi: 1, GbrUl: "64.000000 Kbps", GbrDl: "0.128 Mbps", MaxbrUl: "256 Kbps", MaxbrDl: "512.5 Kbps",
+	})}
+	transfer, err := BuildPDUSessionResourceModifyRequestTransfer(smContext)
+	require.NoError(t, err)
+	var decoded ngapie.PDUSessionResourceModifyRequestTransfer
+	require.NoError(t, ngapie.UnmarshalBinary(transfer, &decoded))
+	gbr := decoded.ProtocolIEs.List[0].QosFlowAddOrModifyRequestList.List[0].QosFlowLevelQosParameters.GBRQosInformation
+	require.NotNil(t, gbr)
+	require.EqualValues(t, 64000, gbr.GuaranteedFlowBitRateUL.Value)
+	require.EqualValues(t, 128000, gbr.GuaranteedFlowBitRateDL.Value)
+	require.EqualValues(t, 256000, gbr.MaximumFlowBitRateUL.Value)
+	require.EqualValues(t, 512500, gbr.MaximumFlowBitRateDL.Value)
+}
