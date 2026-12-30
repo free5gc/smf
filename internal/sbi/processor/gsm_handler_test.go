@@ -10,7 +10,6 @@ import (
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/sbi/processor"
-	"github.com/free5gc/util/idgenerator"
 )
 
 // contents builds an ie.PacketFilterContents with the "absent" sentinels the
@@ -152,11 +151,7 @@ func TestBuildNASPacketFilterFromPacketFilterInfo(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			smCtx := &context.SMContext{
-				PacketFilterIDGenerator: idgenerator.NewGenerator(1, 255),
-				PacketFilterIDToNASPFID: make(map[string]uint8),
-			}
-			packetFilters, err := context.BuildNASPacketFiltersFromFlowInformation(&tc.flowInfo, smCtx)
+			packetFilters, err := context.BuildNASPacketFiltersFromFlowInformation(&tc.flowInfo)
 			require.NoError(t, err)
 
 			require.Len(t, packetFilters, len(tc.packetFilter))

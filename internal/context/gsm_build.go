@@ -65,8 +65,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 		if pccRule.QFI == 0 {
 			continue
 		}
-		if qosRule, err1 := pccRule.BuildNasQoSRule(smContext,
-			nasie.OpCode_CreateNewQosRule); err1 != nil {
+		if qosRule, err1 := pccRule.BuildNasQoSRule(nasie.OpCode_CreateNewQosRule); err1 != nil {
 			logger.GsmLog.Warnln("Create QoS rule from pcc error ", err1)
 		} else {
 			if ruleID, err2 := smContext.QoSRuleIDGenerator.Allocate(); err2 != nil {
