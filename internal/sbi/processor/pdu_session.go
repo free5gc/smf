@@ -46,6 +46,21 @@ func related(contentID string, content []byte) *multipart.RelatedContent {
 	return &multipart.RelatedContent{ContentID: contentID, Content: content}
 }
 
+// smPolicyRejection returns the 5GSM cause for the UE (TS 29.524 table 5.2.2.2-1) and the error for the
+// AMF when the PCF rejected the SM policy create with pcfCause.
+func smPolicyRejection(pcfCause string) (uint8, *models.Smf_PDUSess_ExtProblemDetails) {
+	switch pcfCause {
+	case "USER_UNKNOWN", "POLICY_CONTEXT_DENIED", "VALIDATION_CONDITION_NOT_MET":
+		return nasie.Cause5GSM_UserAuthOrAuthorizationFailed, &smf_errors.SubscriptionDenied
+	case "ERROR_INITIAL_PARAMETERS":
+		return nasie.Cause5GSM_ReqRejected, &smf_errors.NetworkFailure
+	case "EXCEEDED_UE_SLICE_DATA_RATE", "EXCEEDED_SLICE_DATA_RATE":
+		return nasie.Cause5GSM_InsufRsrcForSpecificSlice, &smf_errors.InsufficientResourceSlice
+	default:
+		return nasie.Cause5GSM_NwFailure, &smf_errors.NetworkFailure
+	}
+}
+
 func (p *Processor) HandlePDUSessionSMContextCreate(
 	c *gin.Context,
 	request models.PostSmContextsRequestBody,
@@ -283,26 +298,24 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 
 	smPolicyID, smPolicyDecision, err := p.Consumer().SendSMPolicyAssociationCreate(smContext)
 	if err != nil {
+		var pcfCause string
 		if openapiError, ok := err.(openapi.GenericOpenAPIError); ok {
 			switch errModel := openapiError.Model().(type) {
 			case SMPolCtrl.CreateSMPolicyError:
 				problemDetails := errModel.ProblemDetails
 				smContext.Log.Errorln("set sm policy association failed:", err, problemDetails)
 				smContext.SetState(smf_context.InActive)
-
-				if problemDetails.Cause == "USER_UNKNOWN" {
-					p.makeEstRejectResAndReleaseSMContext(c, smContext,
-						nasie.Cause5GSM_ReqRejected,
-						&smf_errors.SubscriptionDenied)
-					return
+				if problemDetails != nil {
+					pcfCause = problemDetails.Cause
 				}
 			default:
 				smContext.Log.Errorln("set sm policy association failed with unknown error model:", err)
 			}
+		} else {
+			smContext.Log.Errorln("set sm policy association failed:", err)
 		}
-		p.makeEstRejectResAndReleaseSMContext(c, smContext,
-			nasie.Cause5GSM_NwFailure,
-			&smf_errors.NetworkFailure)
+		cause5GSM, smfError := smPolicyRejection(pcfCause)
+		p.makeEstRejectResAndReleaseSMContext(c, smContext, cause5GSM, smfError)
 		return
 	}
 	smContext.SMPolicyID = smPolicyID

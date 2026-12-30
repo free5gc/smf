@@ -33,6 +33,12 @@ var (
 		Cause:         "DNN_NOT_SUPPORTED",
 		InvalidParams: nil,
 	}
+	InsufficientResourceSlice = models.Smf_PDUSess_ExtProblemDetails{
+		Title:  "Slice Resource insufficient",
+		Status: http.StatusInternalServerError,
+		Detail: "The request cannot be provided due to insufficient resources for the specific slice.",
+		Cause:  "INSUFFICIENT_RESOURCES_SLICE",
+	}
 	InsufficientResourceSliceDnn = models.Smf_PDUSess_ExtProblemDetails{
 		Title:         "DNN Resource insufficient",
 		Status:        http.StatusInternalServerError,
