@@ -292,6 +292,7 @@ func (r *ReportingTrigger) SetREEMR() { r.Flags |= RPT_TRIG_REEMR }
 func (r *ReportingTrigger) SetUPINT() { r.Flags |= RPT_TRIG_UPINT }
 
 func (r ReportingTrigger) HasVOLTH() bool { return r.Flags&RPT_TRIG_VOLTH != 0 }
+func (r ReportingTrigger) HasQUHTI() bool { return r.Flags&RPT_TRIG_QUHTI != 0 }
 func (r ReportingTrigger) HasVOLQU() bool { return r.Flags&RPT_TRIG_VOLQU != 0 }
 func (r ReportingTrigger) HasQUVTI() bool { return r.Flags&RPT_TRIG_QUVTI != 0 }
 func (r ReportingTrigger) HasSTART() bool { return r.Flags&RPT_TRIG_START != 0 }

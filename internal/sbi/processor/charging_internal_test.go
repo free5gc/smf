@@ -1392,6 +1392,7 @@ const (
 // PCF and CHF are local HTTP/2 stubs. The cached FINAL report represents
 // an already deleted PFCP session whose charging data must survive settlement.
 type chargingReleaseOrderApp struct {
+	cfg      *factory.Config
 	ctx      *smf_context.SMFContext
 	consumer *consumer.Consumer
 }
@@ -1406,7 +1407,7 @@ func (*chargingReleaseOrderApp) Start() {}
 
 func (*chargingReleaseOrderApp) Terminate() {}
 
-func (*chargingReleaseOrderApp) Config() *factory.Config { return nil }
+func (a *chargingReleaseOrderApp) Config() *factory.Config { return a.cfg }
 
 func (a *chargingReleaseOrderApp) Context() *smf_context.SMFContext { return a.ctx }
 

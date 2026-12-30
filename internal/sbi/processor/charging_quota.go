@@ -116,7 +116,8 @@ func (p *Processor) updateGrantedQuotaForRules(
 			trigger = pfcptype.ReportingTrigger{}
 		}
 		configured := chgInfo.QuotaReportingTriggers
-		const quotaTriggers = pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU | pfcptype.RPT_TRIG_QUVTI
+		const quotaTriggers = pfcptype.RPT_TRIG_VOLTH | pfcptype.RPT_TRIG_VOLQU |
+			pfcptype.RPT_TRIG_QUVTI | pfcptype.RPT_TRIG_QUHTI
 		// Keep any default triggers already configured on the URR when the CHF is silent.
 		configured.Flags |= trigger.Flags & quotaTriggers
 		trigger.Flags &^= quotaTriggers
@@ -143,6 +144,15 @@ func (p *Processor) updateGrantedQuotaForRules(
 			}
 		}
 
+		// TS 32.291 Table 6.1.6.2.1.8-1 and TS 32.290 5.4.5: a positive
+		// idle period arms QHT by default until the CHF supplies a trigger list.
+		// Unlike validity time, this is measured by the UPF without VTIME.
+		urr.QuotaHoldingTime = 0
+		if online && ui.QuotaHoldingTime > 0 && (!chgInfo.QuotaTriggersProvided || configured.HasQUHTI()) {
+			trigger.SetQUHTI()
+			urr.QuotaHoldingTime = time.Duration(ui.QuotaHoldingTime) * time.Second
+		}
+
 		urr.QuotaValidityTime = 0
 		if configured.HasQUVTI() && ui.ValidityTime > 0 {
 			// TS 29.244 V17.10.0 clauses 5.2.2.2.1, 8.2.19 and 8.2.132:
@@ -163,6 +173,9 @@ func (p *Processor) updateGrantedQuotaForRules(
 				urr.VolumeQuotaPresent = true
 				urr.VolumeQuota = 0
 			}
+			if trigger.HasQUHTI() && ui.GrantedUnit != nil && ui.GrantedUnit.TotalVolume > 0 {
+				urr.VolumeQuotaPresent = true
+			}
 			if ui.GrantedUnit != nil && urr.VolumeQuotaPresent {
 				urr.VolumeQuota = ui.GrantedUnit.TotalVolume
 			}
@@ -176,6 +189,7 @@ func (p *Processor) replaceChargingTriggers(
 	sm *smf_context.SMContext, upfID string, urr *smf_context.URR, info *smf_context.ChargingInfo,
 	triggers []models.Chf_ConvCharging_Trigger,
 ) {
+	info.QuotaTriggersProvided = true
 	info.QuotaReportingTriggers = pfcptype.ReportingTrigger{}
 	for _, timer := range []**smf_context.Timer{&info.VolumeLimitExpiryTimer, &info.EventLimitExpiryTimer} {
 		if *timer != nil {
@@ -189,6 +203,8 @@ func (p *Processor) replaceChargingTriggers(
 			info.QuotaReportingTriggers.SetVOLTH()
 		case models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED:
 			info.QuotaReportingTriggers.SetVOLQU()
+		case models.Chf_ConvCharging_TriggerType_QHT:
+			info.QuotaReportingTriggers.SetQUHTI()
 		case models.Chf_ConvCharging_TriggerType_VALIDITY_TIME:
 			info.QuotaReportingTriggers.SetQUVTI()
 		case models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT:

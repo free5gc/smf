@@ -51,6 +51,7 @@ type URR struct {
 	ReportingTrigger       pfcptype.ReportingTrigger
 	MeasurementPeriod      time.Duration
 	QuotaValidityTime      time.Duration
+	QuotaHoldingTime       time.Duration
 	MeasurementInformation pfcptype.MeasurementInformation
 	VolumeThreshold        uint64 // Consumed volume that triggers a report.
 	VolumeThresholdIsTotal bool   // Otherwise the threshold applies separately to UL and DL.
