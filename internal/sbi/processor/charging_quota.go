@@ -161,10 +161,14 @@ func (p *Processor) updateGrantedQuotaForRules(
 			if configured.HasVOLQU() {
 				trigger.SetVOLQU()
 				urr.VolumeQuotaPresent = true
-				urr.VolumeQuota = 0
+				urr.VolumeQuota, urr.UplinkVolumeQuota, urr.DownlinkVolumeQuota = 0, 0, 0
 			}
-			if ui.GrantedUnit != nil && urr.VolumeQuotaPresent {
-				urr.VolumeQuota = ui.GrantedUnit.TotalVolume
+			// TS 32.291 Table 6.1.6.2.1.11-1: a new grant replaces all three
+			// volume limits, including directions omitted from the renewal.
+			if grant := ui.GrantedUnit; grant != nil && urr.VolumeQuotaPresent {
+				urr.VolumeQuota = grant.TotalVolume
+				urr.UplinkVolumeQuota = grant.UplinkVolume
+				urr.DownlinkVolumeQuota = grant.DownlinkVolume
 			}
 		}
 
