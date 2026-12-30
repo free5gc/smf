@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -939,6 +940,131 @@ func TestCreateSMContextRejectsPccRuleFailure(t *testing.T) {
 			waitForSMContextRelease(t, sm)
 			require.Empty(t, sm.Tunnel.DataPathPool)
 			require.Empty(t, sm.PFCPContext)
+		})
+	}
+}
+
+func stubChargingCreate(t *testing.T, status int, location string, body any) *gock.Response {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if location != "" {
+			w.Header().Set("Location", "http://"+r.Host+r.URL.Path+location)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, ok := body.(models.ProblemDetails); ok {
+			w.Header().Set("Content-Type", "application/problem+json")
+		}
+		w.WriteHeader(status)
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("write CHF response: %v", err)
+		}
+	}))
+	server.Config.Protocols = new(http.Protocols)
+	server.Config.Protocols.SetUnencryptedHTTP2(true)
+	server.Start()
+	t.Cleanup(server.Close)
+	addr := server.Listener.Addr().(*net.TCPAddr)
+
+	gock.New("http://127.0.0.10:8000"+factory.NrfDiscUriPrefix).
+		Get("/nf-instances").
+		MatchParam("target-nf-type", "CHF").
+		MatchParam("requester-nf-type", "SMF").
+		Reply(http.StatusOK).
+		JSON(models.Nrf_NFDisc_SearchResult{NfInstances: []models.Nrf_NFDisc_NFProfile{{
+			NfInstanceId: "test-chf", NfType: "CHF", NfStatus: "REGISTERED",
+			NfServices: []models.Nrf_NFDisc_NFService{{
+				ServiceName: "nchf-convergedcharging", Scheme: "http", NfServiceStatus: "REGISTERED",
+				IpEndPoints: []models.Nrf_NFMgmt_IpEndPoint{{Ipv4Address: addr.IP.String(), Port: int32(addr.Port)}},
+			}},
+		}}})
+	return gock.New(server.URL).Post("/nchf-convergedcharging/v3/chargingdata$").EnableNetworking().Reply(0)
+}
+
+func TestCreateSMContextChargingFailure(t *testing.T) {
+	const psi = 10
+	first := models.Chf_ConvCharging_ChargingDataResponse{InvocationSequenceNumber: 1}
+	for _, tc := range []struct {
+		name     string
+		status   int
+		location string
+		body     any
+		denied   bool
+	}{
+		{"server failure", 500, "", models.ProblemDetails{Cause: "SYSTEM_FAILURE"}, false},
+		{"unknown user", 404, "", models.ProblemDetails{Cause: "USER_UNKNOWN"}, true},
+		{"quota denied", 403, "", models.ProblemDetails{Cause: "QUOTA_LIMIT_REACHED"}, true},
+		{"no location", 201, "", first, false},
+		{"empty reference", 201, "/", first, false},
+		{"collection only", 201, "?id=1", first, false},
+		{"extra path segment", 201, "/ref/update", first, false},
+		{"wrong sequence", 201, "/ref", models.Chf_ConvCharging_ChargingDataResponse{InvocationSequenceNumber: 2}, false},
+		{"failed invocation", 201, "/ref", models.Chf_ConvCharging_ChargingDataResponse{
+			InvocationSequenceNumber: 1, InvocationResult: &models.Chf_ConvCharging_InvocationResult{
+				Error: &models.ProblemDetails{Cause: "CHARGING_FAILED"},
+			},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := setupAcceptTest(t, &acceptTestPFCPClient{})
+			create := stubChargingCreate(t, tc.status, tc.location, tc.body)
+			var sm *smf_context.SMContext
+			policyDelete := stubSMPolicyDelete().Map(func(r *http.Response) *http.Response {
+				sm = smf_context.GetSMContextById(acceptTestSupi, psi)
+				return r
+			})
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			p.HandlePDUSessionSMContextCreate(c, acceptTestCreateRequest(psi), nil)
+			require.True(t, create.Done())
+			want, cause := PDUSession_errors.NetworkFailure, nasie.Cause5GSM_NwFailure
+			if tc.denied {
+				want, cause = PDUSession_errors.SubscriptionDenied, nasie.Cause5GSM_ReqRejected
+			}
+			require.Equal(t, int(want.Status), rec.Code)
+			require.Empty(t, rec.Header().Get("Location"))
+			var rsp models.PostSmContextsResponse403
+			require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
+			require.NotNil(t, rsp.JsonData)
+			require.NotNil(t, rsp.JsonData.Error)
+			require.Equal(t, want.Cause, rsp.JsonData.Error.Cause)
+			require.NotNil(t, rsp.BinaryDataN1SmMessage)
+			require.Equal(t, buildPDUSessionEstablishmentReject(psi, psi, cause), rsp.BinaryDataN1SmMessage.Content)
+			require.True(t, policyDelete.Done())
+			require.NotNil(t, sm)
+			waitForSMContextRelease(t, sm)
+			require.Empty(t, sm.ChargingDataRef)
+			require.Empty(t, sm.SessionRules)
+			require.Empty(t, sm.PFCPContext)
+		})
+	}
+}
+
+func TestCreateSMContextChargingAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		location string
+		body     any
+		wantRef  string
+	}{
+		{"charged", 201, "/ref-1", models.Chf_ConvCharging_ChargingDataResponse{InvocationSequenceNumber: 1}, "ref-1"},
+		{"exempt", 403, "", models.ProblemDetails{Cause: "CHARGING_NOT_APPLICABLE"}, ""},
+		{"exempt invocation", 403, "", models.Chf_ConvCharging_ChargingDataResponse{
+			InvocationResult: &models.Chf_ConvCharging_InvocationResult{
+				Error: &models.ProblemDetails{Cause: "CHARGING_NOT_APPLICABLE"},
+			},
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := setupAcceptTest(t, &acceptTestPFCPClient{})
+			create := stubChargingCreate(t, tc.status, tc.location, tc.body)
+			stubN1N2MessageTransfer(models.Amf_Comm_N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED)
+			sm := createAcceptTestSMContext(t, p, 11, nil)
+			sm.SMLock.Lock()
+			defer sm.SMLock.Unlock()
+			require.True(t, create.Done())
+			require.Equal(t, smf_context.Active, sm.State())
+			require.Equal(t, tc.wantRef, sm.ChargingDataRef)
 		})
 	}
 }

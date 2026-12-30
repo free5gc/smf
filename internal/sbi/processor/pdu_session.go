@@ -314,8 +314,23 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		smContext.Supi, smContext.PDUSessionID)
 	if err = p.Consumer().CHFSelection(smContext); err != nil {
 		logger.PduSessLog.Errorln("chf selection error:", err)
-	} else {
-		p.CreateChargingSession(smContext)
+	} else if problem, createErr := p.CreateChargingSession(smContext); createErr != nil || problem != nil {
+		// TS 32.291 Table 6.1.7.3-1 explicitly permits service without charging
+		// for CHARGING_NOT_APPLICABLE. Otherwise reject a failed initial request.
+		switch {
+		case createErr == nil && problem.Status == http.StatusForbidden && problem.Cause == "CHARGING_NOT_APPLICABLE":
+			smContext.Log.Info("CHF allowed service without charging")
+		case createErr == nil && chargingDenied(problem):
+			smContext.Log.Warnf("CHF denied service: %s", problem.Cause)
+			p.makeEstRejectResAndReleaseSMContext(c, smContext,
+				nasie.Cause5GSM_ReqRejected, &smf_errors.SubscriptionDenied)
+			return
+		default:
+			smContext.Log.Errorf("Charging session creation failed: problem=%+v err=%v", problem, createErr)
+			p.makeEstRejectResAndReleaseSMContext(c, smContext,
+				nasie.Cause5GSM_NwFailure, &smf_errors.NetworkFailure)
+			return
+		}
 	}
 
 	// Update SessionRule from decision
