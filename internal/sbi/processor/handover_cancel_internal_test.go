@@ -238,3 +238,33 @@ func TestHandoverCompletedAfterFailedPreparation(t *testing.T) {
 	require.NotContains(t, dlTunnels(t, upf.requests), hoTargetTunnel)
 	require.Equal(t, hoSourceTunnel, anTunnel(e.sm))
 }
+
+// A handover that ends without a cancel, e.g. because the target NG-RAN resets,
+// leaves its indirect forwarding tunnel at the UPF: the next Handover Required
+// removes it, or fails and keeps it if the UPF refuses.
+func TestHandoverRequiredRemovesLeftForwardingTunnel(t *testing.T) {
+	e, upf := newHandoverTestEnv(t)
+	leftPDR, leftFAR := prepareHandover(t, e, upf)
+	required, err := ngapie.MarshalBinary(&ngapie.HandoverRequiredTransfer{})
+	require.NoError(t, err)
+	sendHandoverRequired := func() *httptest.ResponseRecorder {
+		return ueQosModUpdateSMContext(t, e.p, e.sm, models.UpdateSmContextRequestBody{
+			JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+				HoState:      models.Smf_PDUSess_HoState_PREPARING,
+				N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
+				N2SmInfo:     &models.RefToBinaryData{ContentId: "HoRequired"},
+			},
+			BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "HoRequired", Content: required},
+		})
+	}
+
+	e.refuseN4()
+	require.Equal(t, http.StatusForbidden, sendHandoverRequired().Code)
+
+	e.p.SetActivePFCPClient(upf)
+	requireHoState(t, sendHandoverRequired(), models.Smf_PDUSess_HoState_PREPARING)
+	pdrs, fars := removedIDs(t, upf.requests)
+	require.Equal(t, []uint16{leftPDR}, pdrs)
+	require.Equal(t, []uint32{leftFAR}, fars)
+	require.Nil(t, e.sm.IndirectForwardingTunnel)
+}

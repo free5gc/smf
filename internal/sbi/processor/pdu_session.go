@@ -1043,6 +1043,18 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 		}
 		response.JsonData.HoState = models.Smf_PDUSess_HoState_PREPARING
+
+		// An earlier handover can have left its indirect forwarding path: the AMF
+		// sends no cancel when the target NG-RAN resets, for example.
+		if left := smContext.IndirectForwardingTunnel; left != nil {
+			left.RemovePDR()
+			leftPDR := left.FirstDPNode.GetUpLinkPDR()
+			pdrList = append(pdrList, leftPDR)
+			farList = append(farList, leftPDR.FAR)
+			removeIndirectForwardingAfterSuccess = true
+			sendPFCPModification = true
+			smContext.SetState(smf_context.PFCPModification)
+		}
 	case models.Smf_PDUSess_HoState_PREPARED:
 		smContext.Log.Traceln("In HoState_PREPARED")
 		smContext.CheckState(smf_context.Active)
