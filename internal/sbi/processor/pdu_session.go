@@ -669,6 +669,30 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		}
 	}
 
+	// Resolve a changed route before processing mobility. Only accepted
+	// updates below install it (TS 29.502, 5.2.2.3.6).
+	var amfRoute *servingAMFRoute
+	if smContextUpdateData != nil && smContextUpdateData.ServingNfId != "" {
+		var discoveryErr error
+		if smContext.Smf_PDUSess_SmContextCreateData == nil {
+			discoveryErr = fmt.Errorf("missing SM context create data")
+		} else if needsServingAMFDiscovery(smContext, smContextUpdateData.ServingNfId) {
+			amfRoute, discoveryErr = resolveServingAMF(p.Consumer(), smContextUpdateData.ServingNfId)
+		}
+		if discoveryErr != nil {
+			smContext.Log.Warnf("Cannot update serving AMF: %v", discoveryErr)
+			problem := models.Smf_PDUSess_ExtProblemDetails{
+				Status: http.StatusInternalServerError,
+				Cause:  "SYSTEM_FAILURE",
+			}
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+			c.JSON(http.StatusInternalServerError, models.UpdateSmContextResponse400{
+				JsonData: &models.Smf_PDUSess_SmContextUpdateError{Error: &problem},
+			})
+			return
+		}
+	}
+
 	tunnel := smContext.Tunnel
 	dcTunnel := smContext.DCTunnel
 	pdrList := []*smf_context.PDR{}
@@ -1218,6 +1242,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				response.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_HANDOVER_CMD
 				response.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "HANDOVER_CMD"}
 			}
+			applyServingAMFUpdate(smContext, smContextUpdateData, amfRoute)
 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 		case smf_context.SessionUpdateFailed:
 			smContext.Log.Traceln("In case SessionUpdateFailed")
@@ -1253,6 +1278,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 			smContext.Log.Traceln("In case SessionReleaseSuccess")
 			smContext.SetState(smf_context.InActivePending)
+			applyServingAMFUpdate(smContext, smContextUpdateData, amfRoute)
 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 
 		case smf_context.SessionReleaseFailed:
@@ -1284,11 +1310,14 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	case smf_context.ModificationPending:
 		smContext.Log.Traceln("In case ModificationPending")
 		smContext.SetState(smf_context.Active)
+		applyServingAMFUpdate(smContext, smContextUpdateData, amfRoute)
 		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 	case smf_context.InActive, smf_context.InActivePending:
 		smContext.Log.Traceln("In case InActive, InActivePending")
+		applyServingAMFUpdate(smContext, smContextUpdateData, amfRoute)
 		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 	default:
+		applyServingAMFUpdate(smContext, smContextUpdateData, amfRoute)
 		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 	}
 
