@@ -392,9 +392,10 @@ func HandleHandoverRequestAcknowledgeTransfer(b []byte, ctx *SMContext) error {
 		return errors.New("handoverRequestAcknowledgeTransfer.DLNGUUPTNLInformation.Choice")
 	}
 
-	ctx.Tunnel.UpdateANInformation(
-		DLNGUUPGTPTunnel.TransportLayerAddress.Value.Bytes,
-		binary.BigEndian.Uint32(DLNGUUPGTPTunnel.GTPTEID.Value))
+	// Stored only: it becomes the session's AN tunnel at execution (TS 23.502
+	// 4.9.1.3.2 step 11a, 4.9.1.3.3 step 9a), so a canceled handover leaves
+	// the source's in place.
+	ctx.HandoverTargetANTunnel = DLNGUUPGTPTunnel
 
 	DLForwardingInfo := handoverRequestAcknowledgeTransfer.DLForwardingUPTNLInformation
 
@@ -434,6 +435,17 @@ func HandleHandoverRequestAcknowledgeTransfer(b []byte, ctx *SMContext) error {
 	}
 
 	return nil
+}
+
+// HandleHandoverResourceAllocationUnsuccessfulTransfer returns the cause with
+// which the target NG-RAN failed to set up the PDU session for a handover.
+func HandleHandoverResourceAllocationUnsuccessfulTransfer(b []byte, ctx *SMContext) (ngapie.CauseAlt, error) {
+	transfer := ngapie.HandoverResourceAllocationUnsuccessfulTransfer{}
+	if err := ngapie.UnmarshalBinary(b, &transfer); err != nil {
+		return nil, err
+	}
+	ctx.Log.Warnf("Handover Resource Allocation Unsuccessful: %s", strNgapCause(transfer.Cause))
+	return transfer.Cause.Choice, nil
 }
 
 // configureIndirectForwardingTunnel reserves the AN UPF for the complete local
@@ -524,6 +536,18 @@ func configureIndirectForwardingTunnel(ctx *SMContext, forwardingGTP *ngapie.GTP
 	ctx.IndirectForwardingTunnel = indirectPath
 	committed = true
 	return nil
+}
+
+// ApplyHandoverTargetANTunnel makes the DL tunnel of the prepared handover's
+// target the session's AN tunnel, and marks the DL FARs for update.
+func (ctx *SMContext) ApplyHandoverTargetANTunnel() {
+	target := ctx.HandoverTargetANTunnel
+	if target == nil {
+		return
+	}
+	ctx.Tunnel.UpdateANInformation(target.TransportLayerAddress.Value.Bytes,
+		binary.BigEndian.Uint32(target.GTPTEID.Value))
+	ctx.HandoverTargetANTunnel = nil
 }
 
 // RemoveIndirectForwardingTunnel releases local resources created for an
