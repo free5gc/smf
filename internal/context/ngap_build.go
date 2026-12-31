@@ -535,6 +535,16 @@ func BuildPDUSessionResourceModifyIndicationUnsuccessfulTransfer(cause ngapie.Ca
 	return ngapie.MarshalBinary(&transfer)
 }
 
+// TS 38.413 9.3.4.18
+func BuildHandoverPreparationUnsuccessfulTransfer(cause ngapie.CauseAlt) ([]byte, error) {
+	transfer := ngapie.HandoverPreparationUnsuccessfulTransfer{
+		Cause: &ngapie.Cause{
+			Choice: cause,
+		},
+	}
+	return ngapie.MarshalBinary(&transfer)
+}
+
 func BuildPathSwitchRequestUnsuccessfulTransfer(cause ngapie.CauseAlt) (buf []byte, err error) {
 	pathSwitchRequestUnsuccessfulTransfer := ngapie.PathSwitchRequestUnsuccessfulTransfer{
 		Cause: &ngapie.Cause{

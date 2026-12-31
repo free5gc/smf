@@ -437,6 +437,17 @@ func HandleHandoverRequestAcknowledgeTransfer(b []byte, ctx *SMContext) error {
 	return nil
 }
 
+// HandleHandoverResourceAllocationUnsuccessfulTransfer returns the cause with
+// which the target NG-RAN failed to set up the PDU session for a handover.
+func HandleHandoverResourceAllocationUnsuccessfulTransfer(b []byte, ctx *SMContext) (ngapie.CauseAlt, error) {
+	transfer := ngapie.HandoverResourceAllocationUnsuccessfulTransfer{}
+	if err := ngapie.UnmarshalBinary(b, &transfer); err != nil {
+		return nil, err
+	}
+	ctx.Log.Warnf("Handover Resource Allocation Unsuccessful: %s", strNgapCause(transfer.Cause))
+	return transfer.Cause.Choice, nil
+}
+
 // configureIndirectForwardingTunnel reserves the AN UPF for the complete local
 // rule/tunnel configuration. Association Release may change the state to
 // Releasing after the reservation is granted, but it must wait for finishWork

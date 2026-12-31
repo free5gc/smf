@@ -1049,6 +1049,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// Wait till the state becomes Active again
 		// TODO: implement sleep wait in concurrent architecture
 
+		if smContextUpdateData.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_RES_ALLOC_FAIL {
+			p.failHandoverPreparation(c, smContext, relatedBytes(body.BinaryDataN2SmInformation))
+			return
+		}
+
 		smContext.SetState(smf_context.ModificationPending)
 		smContext.HoState = models.Smf_PDUSess_HoState_PREPARED
 		response.JsonData.HoState = models.Smf_PDUSess_HoState_PREPARED
@@ -1353,6 +1358,38 @@ func (p *Processor) rejectPDUSessionResourceModifyIndication(
 	errResponse.BinaryDataN2SmInformation = related("PDU_RES_MOD_IND_FAIL", buf)
 	errResponse.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "PDU_RES_MOD_IND_FAIL"}
 	errResponse.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_IND_FAIL
+	c.Render(http.StatusForbidden, openapi.MultipartRelatedRender{Data: errResponse})
+}
+
+// failHandoverPreparation ends the handover of a PDU session that the target
+// NG-RAN failed to set up (TS 29.502 5.2.2.3.4.2 step 4b). The SMF reserves
+// nothing for the target before its acknowledge, so there is nothing to release.
+func (p *Processor) failHandoverPreparation(c *gin.Context, smContext *smf_context.SMContext, transfer []byte) {
+	cause, err := smf_context.HandleHandoverResourceAllocationUnsuccessfulTransfer(transfer, smContext)
+	if err != nil {
+		smContext.Log.Warnf("Handle HandoverResourceAllocationUnsuccessfulTransfer failed: %+v", err)
+		cause = &ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified}
+	}
+	smContext.HoState = models.Smf_PDUSess_HoState_NONE
+
+	errResponse := models.UpdateSmContextResponse403{
+		JsonData: &models.Smf_PDUSess_SmContextUpdateError{
+			Error: &models.Smf_PDUSess_ExtProblemDetails{
+				Status: http.StatusForbidden,
+				Cause:  "HANDOVER_RESOURCE_ALLOCATION_FAILURE",
+			},
+		},
+	}
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errResponse.JsonData.Error.Cause)
+	buf, err := smf_context.BuildHandoverPreparationUnsuccessfulTransfer(cause)
+	if err != nil {
+		smContext.Log.Errorf("Build HandoverPreparationUnsuccessfulTransfer failed: %+v", err)
+		c.JSON(http.StatusForbidden, errResponse)
+		return
+	}
+	errResponse.BinaryDataN2SmInformation = related("HANDOVER_PREP_FAIL", buf)
+	errResponse.JsonData.N2SmInfo = &models.RefToBinaryData{ContentId: "HANDOVER_PREP_FAIL"}
+	errResponse.JsonData.N2SmInfoType = models.Smf_PDUSess_N2SmInfoType_HANDOVER_PREP_FAIL
 	c.Render(http.StatusForbidden, openapi.MultipartRelatedRender{Data: errResponse})
 }
 

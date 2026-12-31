@@ -223,6 +223,67 @@ func TestHandoverCompletedAfterCancel(t *testing.T) {
 	require.Equal(t, hoSourceTunnel, anTunnel(e.sm))
 }
 
+// A PDU session that the target NG-RAN failed to set up (TS 29.502
+// 5.2.2.3.4.2 steps 3 and 4b): the SMF ends the handover of the session and
+// answers with a Handover Preparation Unsuccessful Transfer that carries the
+// target's cause, or an unspecified one if the target's transfer does not
+// decode. Nothing was set up at the UPF for the target.
+func TestHandoverResourceAllocationFailure(t *testing.T) {
+	noRadioResources := &ngapie.CauseRadioNetwork{
+		Value: ngapie.CauseRadioNetworkPresentNoRadioResourcesAvailableInTargetCell,
+	}
+	failure, err := ngapie.MarshalBinary(&ngapie.HandoverResourceAllocationUnsuccessfulTransfer{
+		Cause: &ngapie.Cause{Choice: noRadioResources},
+	})
+	require.NoError(t, err)
+	required, err := ngapie.MarshalBinary(&ngapie.HandoverRequiredTransfer{})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name     string
+		transfer []byte
+		cause    ngapie.CauseAlt
+	}{
+		{"target's cause", failure, noRadioResources},
+		{"undecodable transfer", []byte{0xff}, &ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, upf := newHandoverTestEnv(t)
+			requireHoState(t, ueQosModUpdateSMContext(t, e.p, e.sm, models.UpdateSmContextRequestBody{
+				JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+					HoState:      models.Smf_PDUSess_HoState_PREPARING,
+					N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
+					N2SmInfo:     &models.RefToBinaryData{ContentId: "HoRequired"},
+				},
+				BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "HoRequired", Content: required},
+			}), models.Smf_PDUSess_HoState_PREPARING)
+
+			rec := ueQosModUpdateSMContext(t, e.p, e.sm, models.UpdateSmContextRequestBody{
+				JsonData: &models.Smf_PDUSess_SmContextUpdateData{
+					HoState:      models.Smf_PDUSess_HoState_PREPARED,
+					N2SmInfoType: models.Smf_PDUSess_N2SmInfoType_HANDOVER_RES_ALLOC_FAIL,
+					N2SmInfo:     &models.RefToBinaryData{ContentId: "HoResAllocFail"},
+				},
+				BinaryDataN2SmInformation: &multipart.RelatedContent{ContentID: "HoResAllocFail", Content: tc.transfer},
+			})
+
+			require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			var rsp models.UpdateSmContextResponse403
+			require.NoError(t, openapi.Deserialize(&rsp, rec.Body.Bytes(), rec.Header().Get("Content-Type")))
+			require.NotNil(t, rsp.JsonData)
+			require.Equal(t, "HANDOVER_RESOURCE_ALLOCATION_FAILURE", rsp.JsonData.Error.Cause)
+			require.Equal(t, models.Smf_PDUSess_N2SmInfoType_HANDOVER_PREP_FAIL, rsp.JsonData.N2SmInfoType)
+			require.NotNil(t, rsp.BinaryDataN2SmInformation)
+			var unsuccessful ngapie.HandoverPreparationUnsuccessfulTransfer
+			require.NoError(t, ngapie.UnmarshalBinary(rsp.BinaryDataN2SmInformation.Content, &unsuccessful))
+			require.Equal(t, tc.cause, unsuccessful.Cause.Choice)
+			require.Equal(t, models.Smf_PDUSess_HoState_NONE, e.sm.HoState)
+			require.Equal(t, smf_context.Active, e.sm.State())
+			require.Empty(t, upf.requests)
+		})
+	}
+}
+
 // A preparation that fails at the SMF, here because the AN UPF is releasing its
 // association when the target's acknowledge comes: the session is not handed
 // over, so a later COMPLETED leaves its downlink on the source.
