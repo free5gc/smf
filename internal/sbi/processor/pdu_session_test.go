@@ -769,7 +769,7 @@ func TestHandlePDUSessionSMContextCreate_InvalidDnnSnssaiInputs(t *testing.T) {
 			require.Equal(t, PDUSession_errors.DnnNotSupported.Status, actual.JsonData.Error.Status)
 			require.NotNil(t, actual.BinaryDataN1SmMessage)
 			require.Equal(t,
-				buildPDUSessionEstablishmentReject(10, 0, nasie.Cause5GSM_ReqRejected),
+				buildPDUSessionEstablishmentReject(10, tc.input.pti, nasie.Cause5GSM_ReqRejected),
 				actual.BinaryDataN1SmMessage.Content,
 			)
 		})

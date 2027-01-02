@@ -133,6 +133,9 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	smContext.Smf_PDUSess_SmContextCreateData = createData
 	smContext.UpdateAccessNetworkInfo(createData.UeLocation, createData.UeTimeZone)
 	smContext.SmStatusNotifyUri = createData.SmContextStatusUri
+	// TS 24.501 6.2.1: every reject below carries the PTI of the request. The UE ignores
+	// a PDU SESSION ESTABLISHMENT REJECT with the unassigned PTI 0 (TS 24.501 7.3.1).
+	smContext.Pti = establishmentRequest.ProcedureTransactionID()
 
 	smContext.SMLock.Lock()
 	needUnlock := true
@@ -184,10 +187,6 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		},
 		SingleNssai: smContext.SNssai,
 	}
-
-	// Set PTI from the request so that a reject built before
-	// HandlePDUSessionEstablishmentRequest carries the UE's PTI.
-	smContext.Pti = establishmentRequest.ProcedureTransactionID()
 
 	ctx, _, oauthErr := smf_context.GetSelf().GetTokenCtxForNFInstance(
 		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFType_UDM,
